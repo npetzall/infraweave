@@ -25,6 +25,14 @@ on:
         type: string
         default: ""
         description: Clouds to build, e.g. "aws" or "aws,azure" (empty uses vars.FEATURES)
+      strategy:
+        required: false
+        type: choice
+        options:
+          - sequential
+          - matrix
+        default: sequential
+        description: "SPIKE: run a target's builds one after another in one job, or one job per build"
 env:
   VERSION: ${{ inputs.version }}
   # The clouds to build (see .github/CI.md); empty builds every cloud.
@@ -66,12 +74,13 @@ jobs:
         env:
           TARGETS: ${{ vars.TARGETS }}
           BINARIES: ${{ vars.BINARIES }}
+          STRATEGY: ${{ inputs.strategy || 'sequential' }}
         run: .github/scripts/binaries_setup-build-matrix.sh
         shell: bash
 
       
   build:
-    name: Build (${{ matrix.name }})
+    name: Build (${{ matrix.job }})
     needs: setup
     strategy:
       fail-fast: false
@@ -96,14 +105,25 @@ jobs:
           rm -f Cargo.toml.bak
           cargo update --workspace --offline
         
-      # SPIKE: a key of its own per branch, so the first run is cold (nothing to
-      # fall back to from the default branch) and saves, and the second is hot.
+      # SPIKE: the cache key holds the selected features (sorted, joined with
+      # "-": cache keys can't contain commas), so runs with different features
+      # never restore each other's cache and look half warm.
+      - name: Cache key for the features
+        id: features-key
+        shell: bash
+        run: |
+          key=$(tr ',' '\n' <<< "$FEATURES" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | { grep -v '^$' || true; } | sort -u | paste -sd- -)
+          echo "key=${key:-default}" >> "$GITHUB_OUTPUT"
+
+      # SPIKE: a key of its own per branch, strategy and features, so the first
+      # run is cold (nothing to fall back to from the default branch) and saves,
+      # and the second is hot.
       - name: Cache Rust dependencies
         id: cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          prefix-key: "spike-${{ github.ref_name }}-single"
-          shared-key: "deps-${{ matrix.rust_target }}"
+          prefix-key: "spike-${{ github.ref_name }}-${{ inputs.strategy || 'sequential' }}-${{ steps.features-key.outputs.key }}"
+          shared-key: ${{ matrix.cache_key }}
           save-if: true
           cache-bin: ${{ runner.os != 'macOS' }}
 
@@ -118,29 +138,41 @@ jobs:
         if: ${{ matrix.cross == true }}
         run: cargo install cross --git https://github.com/cross-rs/cross --rev 49cd054de9b832dfc11a4895c72b0aef533b5c6a
 
-      # FEATURES (e.g. "aws") selects the clouds to build, in place of the
-      # default features of every workspace crate; empty, every cloud is built.
-      # The matrix already left out the binaries it doesn't select. See .github/CI.md.
-      # binaries_build.sh times the build and copies the binaries to release/.
+      # SPIKE: each entry of matrix.builds is one cargo/cross call with its own
+      # features (the unified build with every selected cloud, then one build
+      # per cloud). binaries_build.sh times each call and copies its binaries
+      # to release/ before the next call overwrites them.
       - name: Build
         shell: bash
         env:
           TOOL: ${{ matrix.cross && 'cross' || 'cargo' }}
           TARGET: ${{ matrix.rust_target }}
           NAME: ${{ matrix.name }}
-          BINS: ${{ join(matrix.bins, ' ') }}
-        run: .github/scripts/binaries_build.sh
+          BUILDS: ${{ toJson(matrix.builds) }}
+        run: |
+          # Read the builds first: cross runs docker, which must not read the
+          # loop's stdin.
+          # (No mapfile: bash 3.2 on macOS lacks it.)
+          builds=()
+          while IFS= read -r build; do builds+=("$build"); done < <(jq -c '.[]' <<< "$BUILDS")
+          for build in "${builds[@]}"; do
+            LABEL=$(jq -r '.label' <<< "$build") \
+            SET=$(jq -r '.set' <<< "$build") \
+            FEATURES=$(jq -r '.features' <<< "$build") \
+            BINS=$(jq -r '.bins | join(" ")' <<< "$build") \
+              .github/scripts/binaries_build.sh < /dev/null
+          done
 
       - name: Upload timings
         uses: actions/upload-artifact@v4
         with:
-          name: timings-${{ matrix.name }}
+          name: timings-${{ matrix.artifact }}
           path: target/cargo-timings/*.html
           retention-days: 7
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: binaries-${{ matrix.name }}
+          name: binaries-${{ matrix.artifact }}
           path: release/*
           retention-days: 2

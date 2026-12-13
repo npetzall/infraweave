@@ -22,19 +22,64 @@ while IFS= read -r bin; do
   if [[ -n "$bin" ]]; then echo "Skipping binary '$bin': needs features not in FEATURES='${FEATURES:-}'"; fi
 done < <(dropped_entries "$ALL_BINARIES" "$BINARIES")
 
-matrix=$(echo 'null' | jq -c '
-  {
-    include: ($targets | to_entries | map(.key as $target_name | {
-      name: .key,
-      rust_target: .value.rust_target,
-      runner: .value.runner,
-      bins: [$binaries[] | select(.targets | index($target_name)) | .bin],
-      cross: (if (.value | has("cross")) then .value.cross else true end)
-    }) | map(select((.bins | length) > 0)))
-  }
-' --argjson targets "$TARGETS" --argjson binaries "$BINARIES")
+# SPIKE: per-cloud builds. Unified binaries ("unified": true, e.g. cli) are
+# built once with every selected cloud and keep the name <bin>-<target>. Every
+# other binary is built once per selected cloud it supports, as
+# <bin>-<cloud>-<target>. STRATEGY chooses how the builds are run:
+#   sequential  one job per target, running its builds one after another in
+#               one target/ (one cache per target)
+#   matrix      one job per target and build (one cache per target and build)
+STRATEGY=${STRATEGY:-sequential}
+CLOUDS=$(selected_clouds_json)
+EXTRAS=$(extra_features_json)
 
-echo "matrix=$matrix" >> $GITHUB_OUTPUT
+matrix=$(jq -cn \
+  --argjson targets "$TARGETS" \
+  --argjson binaries "$BINARIES" \
+  --argjson clouds "$CLOUDS" \
+  --argjson extras "$EXTRAS" \
+  --argjson all "$ALL_CLOUDS" \
+  --arg strategy "$STRATEGY" '
+  def builds($target):
+    ($binaries | map(select(.targets | index($target)))) as $bins
+    | [ { label: "unified", set: "",
+          features: (($clouds + $extras) | join(",")),
+          bins: ($bins | map(select(.unified == true) | .bin)) } ]
+      + [ $clouds[] as $c
+          | { label: $c, set: $c,
+              features: (([$c] + $extras) | join(",")),
+              bins: ($bins | map(select(.unified != true and ((.features // $all) | index($c))) | .bin)) } ]
+    | map(select((.bins | length) > 0));
+
+  [ $targets | to_entries[] | .key as $name | .value as $t
+    | { name: $name,
+        rust_target: $t.rust_target,
+        runner: $t.runner,
+        cross: (if ($t | has("cross")) then $t.cross else true end),
+        builds: builds($name) }
+    | select((.builds | length) > 0) ]
+  | if $strategy == "matrix" then
+      map(. as $job | .builds[] | $job + {
+        job: "\($job.name) \(.label)",
+        builds: [.],
+        artifact: "\($job.name)-\(.label)",
+        cache_key: "deps-\($job.rust_target)-\(.label)" })
+    else
+      map(. + {
+        job: .name,
+        artifact: .name,
+        cache_key: "deps-\(.rust_target)" })
+    end
+  | { include: . }
+')
+
+gap=$(gap_report <<< "$ALL_BINARIES")
+echo "$gap"
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+  echo "$gap" >> "$GITHUB_STEP_SUMMARY"
+fi
+
+echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
 echo "Build matrix:"
 echo "$matrix" | jq '.'

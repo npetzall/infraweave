@@ -52,3 +52,49 @@ dropped_entries() {
   jq -rn --argjson all "$1" --argjson kept "$2" '
     ($kept | map(.name // .bin)) as $k | $all[] | (.name // .bin) | select(. as $n | $k | index($n) | not)'
 }
+
+# --- SPIKE: per-cloud builds -------------------------------------------------
+
+# Every cloud feature the workspace has.
+ALL_CLOUDS='["aws","azure"]'
+
+# The selected clouds as a JSON array: the clouds in FEATURES, or every cloud
+# when FEATURES is unset.
+selected_clouds_json() {
+  local features
+  features=$(features_json) || return 1
+  jq -cn --argjson f "$features" --argjson all "$ALL_CLOUDS" \
+    'if $f == null then $all else [$f[] | select(. as $x | $all | index($x))] end'
+}
+
+# The features in FEATURES that are not clouds (e.g. swagger), as a JSON array.
+# They go into every build.
+extra_features_json() {
+  local features
+  features=$(features_json) || return 1
+  jq -cn --argjson f "$features" --argjson all "$ALL_CLOUDS" \
+    'if $f == null then [] else [$f[] | select(. as $x | $all | index($x) | not)] end'
+}
+
+# Print, as Markdown, the gap report for BINARIES (JSON array on stdin): for
+# each selected cloud, the components that another cloud has a binary for and
+# this cloud has not. Unified binaries serve every cloud and are left out. A
+# binary's component is its "component", else its name; a binary without
+# "features" supports every cloud.
+gap_report() {
+  local clouds
+  clouds=$(selected_clouds_json) || return 1
+  jq -r --argjson clouds "$clouds" --argjson all "$ALL_CLOUDS" '
+    map(select(.unified != true) | {component: (.component // .bin), clouds: (.features // $all)})
+    | group_by(.component)
+    | map({component: .[0].component, clouds: (map(.clouds[]) | unique)}) as $components
+    | "### Gap report",
+      "",
+      "Components that another cloud has a binary for and this cloud has not.",
+      "",
+      "| Cloud | Missing |",
+      "|-------|---------|",
+      ($clouds[] as $c
+        | ($components | map(select(.clouds | index($c) | not) | .component)) as $missing
+        | "| \($c) | \(if ($missing | length) == 0 then "–" else ($missing | join(", ")) end) |")'
+}

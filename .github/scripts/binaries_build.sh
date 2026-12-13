@@ -11,7 +11,8 @@ set -euo pipefail
 #   BINS      binaries to build, separated by spaces
 #   FEATURES  comma-separated features; empty builds with the default features
 #   SET       optional set name; when set, it is added to every binary's file
-#             name (<bin>-<set>-<name>) and to the timing row
+#             name (<bin>-<set>-<name>)
+#   LABEL     optional name of the build in the timing row (default: SET)
 #
 # Appends a row to $GITHUB_STEP_SUMMARY: set, features, binaries, seconds and
 # how many crates cargo compiled (vs found fresh), and writes cargo's
@@ -20,9 +21,12 @@ set -euo pipefail
 : "${TOOL:?}" "${TARGET:?}" "${NAME:?}" "${BINS:?}"
 FEATURES=${FEATURES:-}
 SET=${SET:-}
+LABEL=${LABEL:-$SET}
 
 read -r -a bins <<< "$BINS"
-args=(build --release --locked --timings --target "$TARGET")
+# --verbose prints a Fresh line for every crate it did not compile, counted
+# below (CARGO_TERM_VERBOSE may not reach cargo inside the cross container).
+args=(build --release --locked --timings --verbose --target "$TARGET")
 if [[ -n "$FEATURES" ]]; then
   args+=(--no-default-features --features "$FEATURES")
 fi
@@ -53,9 +57,9 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     {
       echo "### Build timings ($NAME)"
       echo
-      echo "| Set | Features | Binaries | Seconds | Compiled | Fresh |"
-      echo "|-----|----------|----------|--------:|---------:|------:|"
+      echo "| Build | Features | Binaries | Seconds | Compiled | Fresh |"
+      echo "|-------|----------|----------|--------:|---------:|------:|"
     } >> "$GITHUB_STEP_SUMMARY"
   fi
-  echo "| ${SET:-–} | ${FEATURES:-default} | ${BINS} | ${seconds} | ${compiled} | ${fresh} |" >> "$GITHUB_STEP_SUMMARY"
+  echo "| ${LABEL:-–} | ${FEATURES:-default} | ${BINS} | ${seconds} | ${compiled} | ${fresh} |" >> "$GITHUB_STEP_SUMMARY"
 fi
