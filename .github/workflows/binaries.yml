@@ -96,13 +96,24 @@ jobs:
           rm -f Cargo.toml.bak
           cargo update --workspace --offline
         
-      # SPIKE: a key of its own per branch, so the first run is cold (nothing to
-      # fall back to from the default branch) and saves, and the second is hot.
+      # SPIKE: the cache key holds the selected features (sorted, joined with
+      # "-": cache keys can't contain commas), so runs with different features
+      # never restore each other's cache and look half warm.
+      - name: Cache key for the features
+        id: features-key
+        shell: bash
+        run: |
+          key=$(tr ',' '\n' <<< "$FEATURES" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | { grep -v '^$' || true; } | sort -u | paste -sd- -)
+          echo "key=${key:-default}" >> "$GITHUB_OUTPUT"
+
+      # SPIKE: a key of its own per branch, strategy and features, so the first
+      # run is cold (nothing to fall back to from the default branch) and saves,
+      # and the second is hot.
       - name: Cache Rust dependencies
         id: cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          prefix-key: "spike-${{ github.ref_name }}-single"
+          prefix-key: "spike-${{ github.ref_name }}-single-${{ steps.features-key.outputs.key }}"
           shared-key: "deps-${{ matrix.rust_target }}"
           save-if: true
           cache-bin: ${{ runner.os != 'macOS' }}

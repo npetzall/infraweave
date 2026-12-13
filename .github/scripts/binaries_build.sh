@@ -22,7 +22,9 @@ FEATURES=${FEATURES:-}
 SET=${SET:-}
 
 read -r -a bins <<< "$BINS"
-args=(build --release --locked --timings --target "$TARGET")
+# --verbose prints a Fresh line for every crate it did not compile, counted
+# below (CARGO_TERM_VERBOSE may not reach cargo inside the cross container).
+args=(build --release --locked --timings --verbose --target "$TARGET")
 if [[ -n "$FEATURES" ]]; then
   args+=(--no-default-features --features "$FEATURES")
 fi
