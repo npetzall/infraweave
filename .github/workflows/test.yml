@@ -40,8 +40,8 @@ jobs:
         if: ${{ !cancelled() && steps.check-cargo-lock.outcome == 'success' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "lint"
-          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          shared-key: "lint-x64-timing"
+          save-if: ${{ github.ref == 'refs/heads/arm64-test-timing' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       # -q: this workflow sets CARGO_TERM_VERBOSE, which would print every compiler call.
       - name: Run clippy
@@ -68,8 +68,8 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test"
-          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          shared-key: "test-x64-timing"
+          save-if: ${{ github.ref == 'refs/heads/arm64-test-timing' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - name: Install cargo-deny
         run: cargo install cargo-deny@0.20.2 --locked
@@ -84,7 +84,16 @@ jobs:
         run: cargo install cargo-nextest --version ${{ env.NEXTEST_VERSION }} --locked
 
       - name: Build nextest archive
-        run: cargo nextest archive --archive-file nextest-archive.tar.zst --cargo-profile ci-tests --locked
+        run: cargo nextest archive --archive-file nextest-archive.tar.zst --cargo-profile ci-tests --locked --timings
+
+      - name: Upload cargo timings
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-timings-x64
+          path: target/cargo-timings/
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: Upload nextest archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -119,7 +128,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test"
+          shared-key: "test-x64-timing"
           save-if: false
 
       - name: Install nextest (should exist in cache)
@@ -214,7 +223,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test"
+          shared-key: "test-x64-timing"
           save-if: false
 
       - name: Install nextest (should exist in cache)
