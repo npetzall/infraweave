@@ -191,7 +191,7 @@ jobs:
             REGION: westus2
             TEST_MODE: true
             CONCURRENCY_LIMIT: 1
-            # Each Azure test also runs a Python Functions host
+            # Each Azure test also runs a Python test API container
             JOBS: 4
     steps:
       - name: Checkout code
