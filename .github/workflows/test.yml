@@ -20,7 +20,7 @@ env:
 
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,7 +40,7 @@ jobs:
         if: ${{ !cancelled() && steps.check-cargo-lock.outcome == 'success' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "lint-x64-timing"
+          shared-key: "lint-arm64-timing"
           save-if: ${{ github.ref == 'refs/heads/arm64-test-timing' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       # -q: this workflow sets CARGO_TERM_VERBOSE, which would print every compiler call.
@@ -49,7 +49,7 @@ jobs:
         run: cargo clippy --locked --workspace -q --no-deps --all-targets
 
   build-tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,7 +68,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-x64-timing"
+          shared-key: "test-arm64-timing"
           save-if: ${{ github.ref == 'refs/heads/arm64-test-timing' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - name: Install cargo-deny
@@ -90,7 +90,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cargo-timings-x64
+          name: cargo-timings-arm64
           path: target/cargo-timings/
           retention-days: 7
           if-no-files-found: warn
@@ -104,7 +104,7 @@ jobs:
 
   unit-tests:
     needs: build-tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -128,7 +128,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-x64-timing"
+          shared-key: "test-arm64-timing"
           save-if: false
 
       - name: Install nextest (should exist in cache)
@@ -154,7 +154,7 @@ jobs:
   integration-test:
     name: integration (${{ matrix.provider.PROVIDER }}, ${{ matrix.shard.name }})
     needs: [build-tests]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     env:
       FILTER: ${{ matrix.shard.filter }}
     strategy:
@@ -223,7 +223,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-x64-timing"
+          shared-key: "test-arm64-timing"
           save-if: false
 
       - name: Install nextest (should exist in cache)
