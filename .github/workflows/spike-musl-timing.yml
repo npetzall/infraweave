@@ -1,0 +1,131 @@
+# SPIKE, not for merging. Finds out why the amd64 musl build got slower when we
+# dropped OpenSSL and cross. Every variant changes one thing compared to the one
+# before it, and runs on the same kind of runner without any cache.
+name: Spike musl timing
+
+on:
+  push:
+    branches: [spike/musl-timing]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_VERBOSE: true
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+  BINS: >-
+    --bin cli --bin gitops --bin internal-api-aws-unified --bin internal-api-local
+    --bin infraweave-chat --bin operator --bin reconciler --bin terraform_runner
+
+jobs:
+  time:
+    name: ${{ matrix.variant.name }} (${{ matrix.repeat }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        repeat: [1, 2, 3]
+        variant:
+          - { name: cross-openssl, ref: f1714e114b417ef3867ea29ff49080cb7e829de0, tool: cross, lld: false }
+          - { name: cross-rustls, ref: eca9009cb0200f40f70f16d70a2fd94685dbe928, tool: cross, lld: false }
+          - { name: native-rustls, ref: 60b5ead7994542604534cbea4c8627b9f42fe0e3, tool: cargo, lld: false }
+          - { name: native-rustls-lld, ref: 60b5ead7994542604534cbea4c8627b9f42fe0e3, tool: cargo, lld: true }
+    env:
+      VARIANT: ${{ matrix.variant.name }}
+      REPEAT: ${{ matrix.repeat }}
+      TOOL: ${{ matrix.variant.tool }}
+    steps:
+      - name: Checkout the code to build
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.variant.ref }}
+
+      - name: Checkout the timing scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tooling
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: ${{ env.TARGET }}
+
+      - name: Describe the runner
+        run: |
+          model=$(lscpu | sed -nE 's/^Model name: *//p' | head -1)
+          echo "CPU=$model" >> "$GITHUB_ENV"
+          echo "$model, $(nproc) cpus"; free -g; cc --version; ld --version
+
+      # The linker wrapper replaces the image's own linker variable.
+      - name: Install cross
+        if: matrix.variant.tool == 'cross'
+        run: |
+          cargo install cross --git https://github.com/cross-rs/cross --rev 49cd054de9b832dfc11a4895c72b0aef533b5c6a
+          cat > Cross.toml <<'TOML'
+          [build.env]
+          passthrough = ["CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=./tooling/.github/timing/timed-gcc"]
+          TOML
+
+      - name: Install musl-tools
+        if: matrix.variant.tool == 'cargo'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools ${{ matrix.variant.lld && 'lld' || '' }}
+          echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=./tooling/.github/timing/timed-gcc" >> "$GITHUB_ENV"
+
+      - name: Use lld
+        if: matrix.variant.lld
+        run: touch tooling/.github/timing/use-lld
+
+      # A throwaway crate: pulls the cross image, so that no download is timed, and
+      # proves that the linker wrapper is used. It leaves the real target dir empty.
+      - name: Warm up
+        run: |
+          cargo fetch --locked --target "$TARGET"
+          mkdir -p "$RUNNER_TEMP/probe/src"
+          cp -R tooling "$RUNNER_TEMP/probe/"
+          if [[ -f Cross.toml ]]; then cp Cross.toml "$RUNNER_TEMP/probe/"; fi
+          cd "$RUNNER_TEMP/probe"
+          printf '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n' > Cargo.toml
+          echo 'fn main() {}' > src/main.rs
+          "$TOOL" build --release --target "$TARGET"
+          test -s tooling/.github/timing/link.log
+
+      - name: Cold build
+        run: |
+          start=$SECONDS
+          # shellcheck disable=SC2086 # BINS holds several arguments
+          "$TOOL" build --release --locked --timings --target "$TARGET" $BINS
+          echo "SECONDS_TAKEN=$((SECONDS - start))" >> "$GITHUB_ENV"
+
+      - name: Report cold build
+        run: |
+          python3 tooling/.github/timing/report.py cold "$SECONDS_TAKEN"
+          cp target/cargo-timings/cargo-timing.html cold.html
+
+      # What a run with a warm cache does: rust-cache keeps the dependencies and
+      # drops the workspace crates.
+      - name: Warm build
+        run: |
+          find . -path ./target -prune -o -path ./tooling -prune -o -path '*/src/*.rs' -print0 | xargs -0 touch
+          start=$SECONDS
+          # shellcheck disable=SC2086 # BINS holds several arguments
+          "$TOOL" build --release --locked --timings --target "$TARGET" $BINS
+          echo "SECONDS_TAKEN=$((SECONDS - start))" >> "$GITHUB_ENV"
+
+      - name: Report warm build
+        run: |
+          python3 tooling/.github/timing/report.py warm "$SECONDS_TAKEN"
+          cp target/cargo-timings/cargo-timing.html warm.html
+
+      - name: Upload timing reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: timing-${{ matrix.variant.name }}-${{ matrix.repeat }}
+          path: |
+            cold.html
+            warm.html
+          retention-days: 14

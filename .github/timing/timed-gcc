@@ -1,0 +1,12 @@
+#!/bin/sh
+# Stands in for the linker of the musl target and logs how long each link takes.
+# The name must end in -gcc: rustc picks the argument style from it.
+# cross has x86_64-linux-musl-gcc; a native runner uses cc, as rustc would.
+dir=$(dirname "$0")
+real=$(command -v x86_64-linux-musl-gcc || command -v cc)
+[ -f "$dir/use-lld" ] && set -- -fuse-ld=lld "$@"
+start=$(date +%s.%N)
+"$real" "$@"
+rc=$?
+echo "$start $(date +%s.%N)" >> "$dir/link.log"
+exit $rc
