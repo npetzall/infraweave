@@ -272,7 +272,7 @@ enum Commands {
     },
     /// Launch interactive TUI for exploring modules and deployments
     Ui,
-    /// Authenticate with InfraWeave API using AWS IAM credentials, or with a CI OIDC token (--ci)
+    /// Sign in to the InfraWeave API in the browser, or with a CI OIDC token (--ci)
     Login {
         /// API endpoint URL (e.g., https://api.example.com/v1) or use INFRAWEAVE_API_ENDPOINT env var
         #[arg(short, long)]
@@ -303,8 +303,15 @@ enum Commands {
         #[arg(long, value_name = "SCOPES")]
         scope: Option<String>,
     },
+    /// Sign out: revoke the refresh token and remove the stored tokens
+    Logout,
     /// Show your identity and the scopes you can use in each project
     Access,
+    /// Run a local InfraWeave backend in Docker for trying things out
+    Local {
+        #[command(subcommand)]
+        command: LocalCommands,
+    },
     /// Start MCP (Model Context Protocol) server for AI tool integration
     #[command(
         about = "MCP server commands for AI tools like Claude Desktop, VSCode Copilot, etc."
@@ -326,6 +333,74 @@ enum Commands {
         #[arg(long)]
         prerelease: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum LocalCommands {
+    /// Start floci and a local API server in Docker, and point the CLI at it
+    Up {
+        /// Host port for the local API
+        #[arg(long, default_value_t = 9090)]
+        port: u16,
+        /// Local API image (defaults to the published image for this CLI version)
+        #[arg(long)]
+        image: Option<String>,
+        /// Runner image that plan/apply jobs run in (defaults to the published
+        /// image for this CLI version). Must be pullable or already in the local daemon.
+        #[arg(long)]
+        runner_image: Option<String>,
+        /// floci image (defaults to the floci release this CLI is tested with).
+        /// Must be pullable or already in the local daemon; a private image is
+        /// pulled with your Docker login.
+        #[arg(long, value_name = "IMAGE")]
+        floci_image: Option<String>,
+        /// Extra environment variable for floci (any FLOCI_*), e.g.
+        /// FLOCI_SERVICES_EKS_WORKER_NODES=k3s-agent. Repeatable. For what a
+        /// test needs from floci beyond the defaults. One of `local up`'s own
+        /// (TLS, networks, storage, ...) can be overridden too, with a
+        /// warning: the rest of the setup may rely on it. Values are visible
+        /// in `docker inspect`; keep secrets out.
+        #[arg(long = "floci-env", value_name = "NAME=VALUE")]
+        floci_env: Vec<String>,
+        /// Terraform directory applied to floci once the stack is up, for what
+        /// a real account already has (VPCs, roles, ...). Applied after the
+        /// local seeding, so it can override seeded SSM parameters.
+        #[arg(long)]
+        landing_zone: Option<std::path::PathBuf>,
+        /// Read modules, stacks and providers that are not published locally
+        /// from the API you are logged in to (read only, over its HTTP API).
+        /// Deploying one copies that version into the local setup.
+        #[arg(long)]
+        registry_proxy: bool,
+        /// Pull container images and Helm charts asked from registry FROM from
+        /// registry TO instead, with your Docker login for TO (`docker login TO`
+        /// first). E.g. <account>.dkr.ecr.<region>.amazonaws.com=<another
+        /// account>.dkr.ecr.<region>.amazonaws.com to use a real account's ECR.
+        /// Repeatable. Account registries not mapped are floci's ECR.
+        #[arg(long = "registry-map", value_name = "FROM=TO")]
+        registry_map: Vec<String>,
+        /// Serve what is asked from a registry floci serves (the account's
+        /// ECR host) under /PREFIX/PATH from REGISTRY/PATH, as a pull-through
+        /// cache rule of a cloud's registry does, e.g. ghcr=ghcr.io for
+        /// <account>.dkr.ecr.<region>.amazonaws.com/ghcr/... Images and Helm
+        /// charts alike. With a Docker login for REGISTRY the proxy sends it;
+        /// without one the pull is anonymous (a Bearer token of the client
+        /// still passes, for the registry's token flow). REGISTRY is a host,
+        /// so Docker Hub's library/ namespace must be in the name. Repeatable.
+        #[arg(long = "pull-through", value_name = "PREFIX=REGISTRY")]
+        pull_through: Vec<String>,
+        /// Run the runners in this VPC (by Name tag; from the landing zone),
+        /// as the workload module's subnet_ids do when deployed: its private
+        /// subnets and default security group. A runner then reaches what
+        /// lives in the VPC as a caller inside it does, e.g. an EKS cluster's
+        /// private endpoint.
+        #[arg(long, value_name = "NAME")]
+        runner_vpc: Option<String>,
+    },
+    /// Stop and remove the local containers (all local data is lost)
+    Down,
+    /// Show the state of the local containers
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -873,6 +948,8 @@ async fn main() {
     let skip_init = matches!(cli.command, Commands::GenerateDocs)
         || matches!(cli.command, Commands::Upgrade { .. })
         || matches!(cli.command, Commands::Login { .. })
+        || matches!(cli.command, Commands::Logout)
+        || matches!(cli.command, Commands::Local { .. })
         || matches!(cli.command, Commands::Mcp { command: None })
         || matches!(
             cli.command,
@@ -1281,6 +1358,7 @@ async fn main() {
                     eprintln!("Error: API endpoint must be provided via --api-endpoint");
                     std::process::exit(1);
                 });
+            let endpoint = commands::auth::normalize_api_endpoint(&endpoint);
 
             let result = if ci {
                 commands::auth::execute_ci_login(endpoint, oidc_token_file, audience, scope).await
@@ -1292,8 +1370,47 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        Commands::Logout => {
+            if let Err(e) = commands::auth::execute_logout().await {
+                eprintln!("Logout failed: {:#}", e);
+                std::process::exit(1);
+            }
+        }
         Commands::Access => {
             commands::access::handle_show(json).await;
+        }
+        Commands::Local { command } => {
+            let result = match command {
+                LocalCommands::Up {
+                    port,
+                    image,
+                    runner_image,
+                    floci_image,
+                    floci_env,
+                    landing_zone,
+                    registry_proxy,
+                    registry_map,
+                    pull_through,
+                    runner_vpc,
+                } => {
+                    commands::local::up(
+                        port,
+                        image,
+                        runner_image,
+                        floci_image,
+                        floci_env,
+                        landing_zone,
+                        registry_proxy,
+                        registry_map,
+                        pull_through,
+                        runner_vpc,
+                    )
+                    .await
+                }
+                LocalCommands::Down => commands::local::down(),
+                LocalCommands::Status => commands::local::status(),
+            };
+            commands::exit_on_err(result);
         }
         Commands::Mcp { command } => {
             match command {

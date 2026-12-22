@@ -26,6 +26,7 @@ mod python_sdk_tests {
     use env_common::interface::GenericCloudHandler;
     use env_defs::{CloudProvider, CloudProviderCommon, DeploymentStatus};
     use futures::StreamExt;
+    use integration_tests::scaffold::{get_image_name, RUST_IMAGE, RUST_TAG};
 
     use std::path::Path;
     use std::process::Command;
@@ -137,6 +138,8 @@ mod python_sdk_tests {
         // joins the same default bridge).
         let floci_ip = infra
             .floci
+            .as_ref()
+            .expect("local_setup starts floci when FLOCI_ENDPOINT is unset")
             .get_bridge_ip_address()
             .await
             .expect("floci bridge ip");
@@ -174,10 +177,15 @@ mod python_sdk_tests {
             "CARGO_TARGET_DIR=/target".into(),
         ]);
 
-        // Build the toolchain image (layers cache across runs).
+        // Build the toolchain image (layers cache across runs), from the
+        // mirrored Rust base when DOCKER_IMAGE_MIRROR is set.
+        let (rust_image, rust_tag) = get_image_name(RUST_IMAGE, RUST_TAG);
+        let rust_base = format!("RUST_IMAGE={rust_image}:{rust_tag}");
         let build = Command::new("docker")
             .args([
                 "build",
+                "--build-arg",
+                &rust_base,
                 "-f",
                 "infraweave_py/Dockerfile.itest",
                 "-t",

@@ -6,19 +6,25 @@ This document describes the CI/CD layout under `.github/`, how workflows and scr
 
 ## Workflows
 
-### Entry-point workflow: `ci_main.yml`
+### Entry-point workflow: `ci_main.yml` and its triggers
 
-**CI (main)** is the main entry point for this repository. It runs on:
+**CI (main)** (`ci_main.yml`) is the main entry point for this repository. It is a reusable workflow with one input, `mode` (`build`, `pre-release` or `release`), and no event triggers of its own. Each trigger is a small workflow that calls it, so each one can be disabled in the Actions UI or filtered on its own:
 
-- **Push** and **pull_request** to the `main` branch
-- **workflow_dispatch** with a mode: `build`, `pre-release`, or `release`
+| File | Workflow | Runs on |
+|------|----------|---------|
+| `ci_main_on_pr.yml` | **CI (main) on PR** | Pull requests to `main` (`mode: build`) |
+| `ci_main_on_push.yml` | **CI (main) on push** | Pushes to `main` (`mode: build`) |
+| `ci_main_on_dispatch.yml` | **CI (main) manual** | `workflow_dispatch` with a mode: `build`, `pre-release`, or `release` |
 
-It does two things:
+On pull requests, drafts are skipped (CI and **Ok to Auto-merge** report as skipped) and marking one ready for review runs it. A newer run for the same pull request cancels the one in progress. **Ok to Auto-merge** lives in `ci_main_on_pr.yml`.
+
+`ci_main.yml` does three things:
 
 1. **Run CI** – Calls the reusable `ci.yml` workflow with:
    - `release_branch: main`
    - `release` / `pre_release` according to the chosen mode
-2. **Release** (only on `main` when mode is `release` or `pre-release`) – Calls `release.yml` to create the GitHub release and optionally publish to PyPI.
+2. **Docs** – Calls `docs.yml`; it deploys to GitHub Pages only for a `release` run on `main`.
+3. **Release** (only on `main` when mode is `release` or `pre-release`) – Calls `release.yml` to create the GitHub release and optionally publish to PyPI.
 
 So for **this** repo, “the main branch” is `main`. In a fork, you would add a similar entry-point workflow that uses **your** default branch (see [Fork setup](#fork-setup)).
 
@@ -36,22 +42,34 @@ So for **this** repo, “the main branch” is `main`. In a fork, you would add 
 
 ### Image mirror: `image_mirror.yml`
 
+#### Which mirror is used
+
+CI pulls from the **public upstream mirror `ghcr.io/infraweave-io/infraweave`** by default, so a fork works without mirroring anything itself. The mirror is **pull only**: built images are always pushed to `ghcr.io/${{ github.repository }}`, and `image_mirror.yml` always copies into `ghcr.io/${{ github.repository }}`.
+
+To use your own mirror instead (e.g. to try a new image before it is in upstream), run **Mirror Docker Images to GHCR** on your fork and set the repository variable **`IMAGE_MIRROR_REPOSITORY`** to your lowercase `owner/repo`. The host is always `ghcr.io`. `test.yml` and `docker.yml` then pull from `ghcr.io/<IMAGE_MIRROR_REPOSITORY>`.
+
 #### How it works in integration tests
 
-Integration tests start several container images (floci, floci-az, the Azure Functions host, k3s, Jaeger, OpenTofu, syft, the testcontainers ryuk reaper). To avoid Docker Hub throttling, CI can pull those images from this repo’s GHCR mirror instead.
+Integration tests start several container images (floci, floci-az, Python for the Azure test API, k3s, Jaeger, OpenTofu, syft, the testcontainers ryuk reaper, the Rust base of the Python SDK test runner). To avoid Docker Hub throttling, CI pulls those images from the GHCR mirror instead.
 
-- **Environment variable:** `DOCKER_IMAGE_MIRROR` must be a **registry prefix only** (no JSON), for example `ghcr.io/owner/repo`. In `.github/workflows/test.yml`, the integration-test job sets it to `ghcr.io/${{ github.repository }}` so forks automatically target their own GHCR namespace. For local runs, export the same shape if you want mirrored pulls.
+- **Environment variable:** `DOCKER_IMAGE_MIRROR` must be a **registry prefix only** (no JSON), for example `ghcr.io/owner/repo`. `.github/workflows/test.yml` sets it to `ghcr.io/<IMAGE_MIRROR_REPOSITORY>` (default `ghcr.io/infraweave-io/infraweave`). For local runs, export the same shape if you want mirrored pulls.
 - **Code:** `integration-tests/src/scaffold.rs` defines a helper `get_image_name(original_image, tag)`.
   - If `DOCKER_IMAGE_MIRROR` is unset or empty, it returns `(original_image, tag)` unchanged (upstream image references).
   - If it is set, it matches `original_image` against a fixed list of upstream names (for example `floci/floci`, `rancher/k3s`) and maps each to a **short mirror basename** (for example `floci`, `k3s`). That basename must match the image part of the `to` field in `.github/vars/default.image_mirror.json` (e.g. `to: "floci:2.5.0"` → basename `floci`). It then returns `(format!("{prefix}/{basename}"), tag)`.
   - Any upstream image **not** handled in that `match` is left as the original reference even when the prefix is set, so new services need an explicit mapping in code.
-- **OpenTofu:** module/stack publishes run the OpenTofu image for the provider lock (`utils/src/terraform.rs`), overridable with `INFRAWEAVE_TF_IMAGE`. `test.yml` sets it to `ghcr.io/${{ github.repository }}/opentofu:<version>`, with the version read from `.tofu-version` (see **OpenTofu version** below).
-- **syft:** module/stack builds with `--generate-sbom` run `anchore/syft:v1.44.0` to produce the providers SBOM (`utils/src/terraform.rs`), overridable with `INFRAWEAVE_SYFT_IMAGE`. The mirror holds it as `syft:v1.44.0`.
-- **Private mirrors:** testcontainers reads the `docker login` credentials itself. The pulls that go through bollard directly (the OpenTofu and syft images, and the Azure Functions base image that is pulled before the testcontainers BuildKit build) use `env_utils::pull_image`, which reads the same credentials from the docker config (`$DOCKER_CONFIG` or `~/.docker/config.json`). `test.yml` logs in to GHCR before the tests, so private GHCR packages work as long as the repository has read access to them.
+- **OpenTofu:** module/stack publishes run the OpenTofu image for the provider lock (`utils/src/terraform.rs`), overridable with `INFRAWEAVE_TF_IMAGE`. `test.yml` sets it to `<DOCKER_IMAGE_MIRROR>/opentofu:<version>`, with the version read from `.tofu-version` (see **OpenTofu version** below).
+- **syft:** module/stack builds with `--generate-sbom` run `anchore/syft:v1.44.0` to produce the providers SBOM (`utils/src/terraform.rs`), overridable with `INFRAWEAVE_SYFT_IMAGE`. `test.yml` sets it to the mirror's `syft:v1.44.0`.
+- **Private mirrors:** testcontainers reads the `docker login` credentials itself. The pulls that go through bollard directly (the OpenTofu and syft images, and the Python base image of the Azure test API that is pulled before the testcontainers BuildKit build) use `env_utils::pull_image`, which reads the same credentials from the docker config (`$DOCKER_CONFIG` or `~/.docker/config.json`). `test.yml` logs in to GHCR before the tests, so private GHCR packages work as long as the repository has read access to them.
+
+#### Base images in Docker builds
+
+The Dockerfiles take their base images as build args that default to the upstream image (`ALPINE_IMAGE`, `DISTROLESS_IMAGE`, `LAMBDA_ADAPTER_IMAGE`, `RUST_IMAGE`). Each `*/bake.hcl` has an `IMAGE_MIRROR` variable: when it is set, the args point at `<IMAGE_MIRROR>/<to>`; when empty (the default, e.g. local `build_image.sh` runs), the Dockerfile defaults are used. `docker.yml` sets `IMAGE_MIRROR` to `ghcr.io/<IMAGE_MIRROR_REPOSITORY>`. The Python SDK test passes `RUST_IMAGE` from `get_image_name`. `internal-api/Dockerfile.azure.debian` is not built by any bake file, so its base image is neither mirrored nor a build arg.
+
+The SBOM attestation (`type=sbom`) is generated by BuildKit's scanner image, `docker/buildkit-syft-scanner:stable-1`. The `sbom()` function in each bake file points it at the mirror when `IMAGE_MIRROR` is set. This is separate from `INFRAWEAVE_SYFT_IMAGE`, which is only used for the providers SBOM.
 
 #### Populate the mirror
 
-**Mirror Docker Images to GHCR** (`image_mirror.yml`) is a standalone workflow you run manually (`workflow_dispatch`). It copies each `from` image (amd64 + arm64) to `ghcr.io/<repository>/<to>`, so images are cached under your repo and pulls in CI hit GHCR instead of Docker Hub (or other upstream registries).
+**Mirror Docker Images to GHCR** (`image_mirror.yml`) is a standalone workflow. It runs weekly (Mondays 04:23 UTC) with the full list in `infraweave-io/infraweave` only, so moving tags such as `cc-debian12:latest` pick up upstream fixes, and can be run manually (`workflow_dispatch`) in any repository. It copies each `from` image (amd64 + arm64) to `ghcr.io/<repository>/<to>`, so images are cached under your repo and pulls in CI hit GHCR instead of Docker Hub (or other upstream registries).
 
 - **Inputs:** `from` and `to` (optional). Set both to mirror just that one image, e.g. to add a new image or retry one that failed. Leave both empty to mirror the full list. Setting only one is an error.
 - **List:** `.github/scripts/image_mirror_list.sh` builds the list when no inputs are given:
@@ -61,7 +79,7 @@ Integration tests start several container images (floci, floci-az, the Azure Fun
 - **Copy:** `.github/scripts/image_mirror_copy.sh` copies the images **one at a time** in a single job (running them in parallel caused failures). It continues past a failed image, writes a ✅/❌ table to the job summary, and fails the job if any image failed.
 - **Docker Hub (optional):** Set secrets **`DOCKERHUB_USERNAME`** and **`DOCKERHUB_TOKEN`** if you want authenticated pulls and higher rate limits; the workflow logs in to Docker Hub only when `DOCKERHUB_USERNAME` is non-empty.
 
-Run this workflow after changing the list or `.tofu-version` (or periodically) so GHCR contains the tags your tests resolve to.
+Run this workflow manually after changing the list or `.tofu-version` (forks: also periodically) so GHCR contains the tags your tests resolve to.
 
 #### Adding a new image
 
@@ -69,19 +87,20 @@ Run this workflow after changing the list or `.tofu-version` (or periodically) s
 
 - Extend the mirror list via the repository variable **`DOCKER_IMAGE_MIRROR`** (JSON array merged as above), or edit `.github/vars/default.image_mirror.json` on your fork if you prefer not to use the variable.
 - Add a **new arm** to the `match` in `get_image_name` in `integration-tests/src/scaffold.rs` so the upstream `original_image` maps to the same short name as the `to` field’s image component. Without that change, tests keep pulling the upstream image even when the mirror job pushes to GHCR.
-- Ensure GHCR packages are visible to the workflows or actors that pull them (package permissions), then run **Mirror Docker Images to GHCR** and run integration tests with `DOCKER_IMAGE_MIRROR` pointing at your `ghcr.io/owner/repo` prefix.
+- Ensure GHCR packages are visible to the workflows or actors that pull them (package permissions), run **Mirror Docker Images to GHCR**, and set **`IMAGE_MIRROR_REPOSITORY`** to your `owner/repo` so CI pulls from your mirror.
 
 ##### Contributing back to infraweave
 
 - Add a `{ "from", "to" }` entry to `.github/vars/default.image_mirror.json` using the same naming convention as existing rows (`to` is `basename:tag` under this repository’s GHCR path).
-- Extend `get_image_name` in `integration-tests/src/scaffold.rs` with the new upstream image string and matching short basename.
+- Extend `get_image_name` in `integration-tests/src/scaffold.rs` with the new upstream image string and matching short basename (or, for a Dockerfile base image, add a build arg and set it with `mirrored(...)` in the bake file).
 - Open a PR so default CI and the mirror workflow stay in sync.
+- After the PR merges, a maintainer runs **Mirror Docker Images to GHCR** (or with `from`/`to` for just the new image) so the upstream mirror has it.
 
 ### Documentation: `docs.yml`
 
-**Build & Deploy Documentation** runs on push and pull_request to `main`. It builds the MkDocs site (Rust + Python, CLI reference, MkDocs Material), runs on the default branch only for deployment.
+**Build & Deploy Documentation** is called from `ci_main.yml` after CI. It builds the MkDocs site (Rust + Python, CLI reference, MkDocs Material).
 
-- **On push to `main`:** Builds the site, uploads the artifact, and deploys to **GitHub Pages**.
+- **On a `release` run on `main`:** Builds the site, uploads the artifact, and deploys to **GitHub Pages**.
 - **On pull requests (to `main`):** Builds the site and uploads a **docs-preview** artifact (7-day retention); if the PR is from the same repo, it comments on the PR with instructions to download and view the preview.
 - **Rust cache:** Uses `save-if` on the repository default branch (see [Caching](#caching)).
 
@@ -123,9 +142,11 @@ Tests for these scripts live in `.github/scripts_test/` (e.g. `test_calculate-ve
 
 - **Repository / organization variables** (e.g. in GitHub Settings → Secrets and variables → Actions) can override defaults:
   - `TARGETS`, `BINARIES`, `DOCKER_IMAGES`, `PYTHON_WHEELS`, etc.
-  - **`DOCKER_IMAGE_MIRROR`** – Optional **JSON array** for `image_mirror.yml` only: merged into `.github/vars/default.image_mirror.json` by `image_mirror_list.sh` (details under **Image mirror** above). Integration tests use the **same name as an environment variable** with a different meaning (GHCR prefix); in this repo that env is set in `test.yml`, not from this var.
+  - **`IMAGE_MIRROR_REPOSITORY`** – Optional lowercase `owner/repo` of the GHCR mirror CI pulls from (default `infraweave-io/infraweave`). See **Which mirror is used** above.
+  - **`DOCKER_IMAGE_MIRROR`** – Optional **JSON array** for `image_mirror.yml` only: merged into `.github/vars/default.image_mirror.json` by `image_mirror_list.sh` (details under **Image mirror** above). Integration tests use the **same name as an environment variable** with a different meaning (GHCR prefix); in this repo that env is set in `test.yml` from `IMAGE_MIRROR_REPOSITORY`, not from this var.
   - `VERSION_STABLE`, `RELEASE_ASSETS`, `PYPI_PUBLISH`.
   - **`TEST_SHARDS`**, **`TEST_JOBS`**: integration-test sharding and parallelism in `test.yml` (see **Integration-test shards** below).
+  - **`RUNNER_DEFAULT`**, **`RUNNERS`**: runners for the build and test jobs (see **Runners** below).
 - **Default JSON configs** under `.github/vars/`:
   - `default.targets.json` – Rust/runner targets (e.g. linux-amd64, macos-arm64).
   - `default.binaries.json`, `default.docker.json`, `default.python_wheels.json`, `default.image_mirror.json` – used when the corresponding vars are not set.
@@ -139,6 +160,37 @@ Workflows pass these vars into the scripts (see e.g. `binaries.yml` with `vars.T
 - `test.yml` – `setup-opentofu` in the unit-test and integration-test jobs, and the `INFRAWEAVE_TF_IMAGE` tag.
 - `docker.yml` and `build_image.sh` – passed as `TOFU_VERSION` to `terraform_runner/bake.hcl`, which sets the build arg of `terraform_runner/Dockerfile.tofu.alpine` (the build fails if it is empty).
 - `image_mirror_list.sh` – mirrors `ghcr.io/opentofu/opentofu:<version>`.
+
+### Runners
+
+The `test.yml` jobs default to `ubuntu-24.04-arm`; the binaries and wheels builds use the target's `runner` in `TARGETS`. Two repository variables switch the jobs that build or run tests to other runners, for example larger runners with more vCPU. Light jobs (`ubuntu-slim`, docs, release, the Docker packaging job) are not affected.
+
+- **`RUNNER_DEFAULT`**: a runner label that replaces the default on every `test.yml` job listed below, and `ubuntu-latest` on the build-matrix targets that use it. It never replaces other build-matrix runners such as `macos-latest`.
+- **`RUNNERS`**: a JSON object that sets the runner for one job. A key here wins over `RUNNER_DEFAULT`. Keys:
+
+  | Key | Job |
+  |-----|-----|
+  | `lint` | `test.yml` lint (fmt, clippy) |
+  | `build-tests` | `test.yml` build-tests (cargo deny, nextest archive) |
+  | `unit-tests` | `test.yml` unit-tests |
+  | `integration-test` | `test.yml` integration-test (every provider and shard) |
+  | `binaries:<target>` | `binaries.yml` build for one target from `TARGETS`, e.g. `binaries:linux-amd64` |
+  | `wheels:<target>` | `wheels-maturin-action.yml` build for one target, e.g. `wheels:linux-amd64` |
+
+  Keys that match no job are ignored.
+
+Precedence: `RUNNERS[<key>]`, then `RUNNER_DEFAULT` (for build-matrix targets, only where the target's `runner` is `ubuntu-latest`), then the default (`ubuntu-24.04-arm` for `test.yml`, or the target's `runner` in `TARGETS`).
+
+`build-tests` compiles the test binaries that `unit-tests` and `integration-test` run, so these three must use runners of the same architecture. To move one of them to another architecture, move all three.
+
+Example: 4-vCPU x64 runners everywhere (the tests included), but keep lint on a standard runner and build linux-arm64 natively:
+
+```
+RUNNER_DEFAULT = ubuntu-latest-4core
+RUNNERS        = {"lint":"ubuntu-latest","binaries:linux-arm64":"ubuntu-24.04-arm-4core"}
+```
+
+The integration tests are tuned to the vCPU count (see **Integration-test shards** below). If the runners you choose have a different number of vCPU, set `TEST_JOBS` and `TEST_SHARDS` to match.
 
 ### Integration-test shards
 
@@ -173,7 +225,7 @@ To run the same CI and (optionally) release flow on **your** fork with **your** 
 `ci_main.yml` is tied to **this** repo’s `main`. In a fork, add a workflow that triggers on **your** default branch and calls the same reusable workflows with that branch name.
 
 **Option A – Same branch name (`main`)**  
-If your fork’s default branch is also `main`, you can keep using `ci_main.yml` as-is (it will run on your fork’s `main`).
+If your fork’s default branch is also `main`, you can keep using `ci_main.yml` and its trigger files as-is (they will run on your fork’s `main`). Disable the trigger files you don't want in the Actions UI.
 
 **Option B – Different branch name (e.g. `master` or `trunk`)**  
 Create a new file, e.g. `.github/workflows/ci_fork_main.yml`, modeled on `ci_main.yml` but with your branch and name:

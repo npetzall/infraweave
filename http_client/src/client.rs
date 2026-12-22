@@ -157,12 +157,48 @@ struct RefreshResponse {
     message: Option<String>,
 }
 
-/// POST refresh_token to /api/v1/auth/token to obtain fresh tokens, persist, return them.
+/// Refresh the interactive login's tokens, persist and return them: at the
+/// IdP when the login signed in there directly, else through the API's
+/// /api/v1/auth/token bridge.
 async fn try_refresh_tokens() -> Result<StoredTokens> {
     let tokens = load_tokens()?;
     let refresh_token = tokens.refresh_token.clone().ok_or_else(|| {
         anyhow!("No refresh token available. Please run 'infraweave login' to re-authenticate.")
     })?;
+
+    if let Some(oidc_client) = tokens.oidc_client.clone() {
+        eprintln!("Access token expired; attempting refresh at the identity provider");
+        let resp = crate::oidc::token_request(
+            &oidc_client,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh_token),
+            ],
+        )
+        .await
+        .map_err(|e| {
+            anyhow!(
+                "Token refresh failed: {:#}. Please run 'infraweave login' to re-authenticate.",
+                e
+            )
+        })?;
+        let access_token = resp
+            .access_token
+            .ok_or_else(|| anyhow!("No access token in refresh response"))?;
+        let id_token = resp
+            .id_token
+            .ok_or_else(|| anyhow!("No ID token in refresh response"))?;
+        let new_tokens = StoredTokens {
+            expires_at: extract_jwt_expiration(&access_token).ok(),
+            access_token,
+            id_token,
+            refresh_token: resp.refresh_token.or(Some(refresh_token)),
+            ..tokens
+        };
+        store_tokens(&new_tokens)?;
+        eprintln!("Token refreshed successfully");
+        return Ok(new_tokens);
+    }
 
     eprintln!("Access token expired; attempting refresh via /api/v1/auth/token");
 
@@ -230,6 +266,7 @@ async fn try_refresh_tokens() -> Result<StoredTokens> {
         region: Some(region),
         method: Some(AuthMethod::Interactive),
         ci_source: None,
+        oidc_client: None,
     };
 
     store_tokens(&new_tokens)?;
@@ -544,6 +581,68 @@ async fn http_get_bytes(path: &str) -> Result<Vec<u8>> {
         .await
         .map(|b| b.to_vec())
         .context("Failed to read response body bytes")
+}
+
+/// A response from [`http_forward`], passed on as received.
+pub struct ForwardedResponse {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub next_token: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// An authenticated request to the logged-in API whose response comes back as
+/// is, error statuses included, for proxying it (`infraweave local up
+/// --registry-proxy`). `path_and_query` starts with `/api/`.
+pub async fn http_forward(
+    method: &str,
+    path_and_query: &str,
+    json_body: Option<Vec<u8>>,
+) -> Result<ForwardedResponse> {
+    let endpoint = get_api_endpoint()?;
+    let token = get_bearer_token().await?;
+    let url = format!("{}{}", endpoint.trim_end_matches('/'), path_and_query);
+    let method = reqwest::Method::from_bytes(method.as_bytes())
+        .with_context(|| format!("Invalid HTTP method {}", method))?;
+
+    let mut request = shared_client()
+        .request(method.clone(), &url)
+        .header("Authorization", format!("Bearer {}", token))
+        .header("Accept-Encoding", "gzip, deflate, br, zstd");
+    if let Some(body) = json_body {
+        request = request
+            .header("Content-Type", "application/json")
+            .body(body);
+    }
+    let response = request
+        .send()
+        .await
+        .with_context(|| format!("Failed to make request to {}", url))?;
+    log_trace_id(&response, method.as_str(), &url);
+
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let (status, content_type, next_token) = (
+        response.status().as_u16(),
+        header("content-type"),
+        header(NEXT_TOKEN_HEADER),
+    );
+    let body = response
+        .bytes()
+        .await
+        .context("Failed to read response body")?
+        .to_vec();
+    Ok(ForwardedResponse {
+        status,
+        content_type,
+        next_token,
+        body,
+    })
 }
 
 pub fn is_not_found_error(err: &anyhow::Error) -> bool {
@@ -965,6 +1064,68 @@ pub async fn http_deprecate_module(
         .json()
         .await
         .context("Failed to parse JSON response")
+}
+
+/// Promote a module version to another track via HTTP API
+pub async fn http_promote_module(
+    module: &str,
+    from_track: &str,
+    from_version: &str,
+    to_track: &str,
+    to_version: &str,
+    comment: Option<&str>,
+) -> Result<Value> {
+    http_promote(
+        "/api/v1/module/promote",
+        module,
+        from_track,
+        from_version,
+        to_track,
+        to_version,
+        comment,
+    )
+    .await
+}
+
+/// Promote a stack version to another track via HTTP API
+pub async fn http_promote_stack(
+    stack: &str,
+    from_track: &str,
+    from_version: &str,
+    to_track: &str,
+    to_version: &str,
+    comment: Option<&str>,
+) -> Result<Value> {
+    http_promote(
+        "/api/v1/stack/promote",
+        stack,
+        from_track,
+        from_version,
+        to_track,
+        to_version,
+        comment,
+    )
+    .await
+}
+
+async fn http_promote(
+    path: &str,
+    name: &str,
+    from_track: &str,
+    from_version: &str,
+    to_track: &str,
+    to_version: &str,
+    comment: Option<&str>,
+) -> Result<Value> {
+    let body = serde_json::json!({
+        "name": name,
+        "from_track": from_track,
+        "from_version": from_version,
+        "to_track": to_track,
+        "to_version": to_version,
+        "comment": comment
+    });
+    http_post(path, &body).await
 }
 
 /// Publish a provider via HTTP API

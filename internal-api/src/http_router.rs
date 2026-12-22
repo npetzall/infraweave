@@ -19,8 +19,8 @@ use crate::handlers;
 use crate::http_authz::auth_middleware;
 use crate::http_response::handle_result;
 use crate::publish_routes::{
-    deprecate_module, deprecate_stack, download_provider, publish_module, publish_policy,
-    publish_provider, publish_stack,
+    deprecate_module, deprecate_stack, download_provider, promote_module, promote_stack,
+    publish_module, publish_policy, publish_provider, publish_stack,
 };
 use crate::runtime::AuthMode;
 
@@ -98,6 +98,8 @@ use utoipa_swagger_ui::SwaggerUi;
         crate::publish_routes::publish_policy,
         crate::publish_routes::deprecate_module,
         crate::publish_routes::deprecate_stack,
+        crate::publish_routes::promote_module,
+        crate::publish_routes::promote_stack,
     ),
     tags(
         (name = "meta", description = "Service metadata and region discovery"),
@@ -110,7 +112,7 @@ use utoipa_swagger_ui::SwaggerUi;
         (name = "providers", description = "Provider registry"),
         (name = "policies", description = "Policy registry"),
         (name = "projects", description = "Project listing"),
-        (name = "publish", description = "Publish and deprecate artifacts"),
+        (name = "publish", description = "Publish, promote and deprecate artifacts"),
     )
 )]
 struct ApiDoc;
@@ -213,10 +215,6 @@ pub fn create_router_with_auth(auth: AuthMode) -> Router {
 
     // Open routes / Global lookups
     let open_routes = Router::new()
-        .route(
-            "/2015-03-31/functions/{function_name}/invocations",
-            post(handlers::handle_lambda_invocation),
-        )
         // Authentication / Token bridge route (generic OIDC)
         .route("/api/v1/auth/token", post(handle_auth_token))
         // CI workload login (token exchange). Unauthenticated at the gateway:
@@ -303,6 +301,9 @@ pub fn create_router_with_auth(auth: AuthMode) -> Router {
         .route("/api/v1/module/publish", post(publish_module))
         // Stack publish route - accepts pre-built stacks (same format as modules)
         .route("/api/v1/stack/publish", post(publish_stack))
+        // Promote routes - copy an existing version to another track
+        .route("/api/v1/module/promote", post(promote_module))
+        .route("/api/v1/stack/promote", post(promote_stack))
         // Provider publish route - accepts pre-built providers
         .route("/api/v1/provider/publish", post(publish_provider))
         // Policy publish route - accepts pre-built policies
@@ -1990,11 +1991,16 @@ async fn get_meta_info() -> impl IntoResponse {
     let region = std::env::var("REGION")
         .or_else(|_| std::env::var("AWS_REGION"))
         .unwrap_or_else(|_| "unknown".to_string());
-    Json(json!({
+    let mut meta = json!({
         "region": region,
         "service": "infraweave-internal-api",
         "version": env!("CARGO_PKG_VERSION")
-    }))
+    });
+    // Lets `infraweave login` sign in at the IdP directly, without AWS credentials.
+    if let Some(oidc) = crate::auth_handler::public_client_info().await {
+        meta["oidc"] = oidc;
+    }
+    Json(meta)
 }
 
 #[cfg(test)]
@@ -2542,6 +2548,25 @@ mod tests {
         }
         assert_eq!(
             bridge_request(Method::POST, "/api/v1/module/publish", plan_only).await,
+            StatusCode::FORBIDDEN
+        );
+        // Publishing to dev does not let a token release.
+        let publish_only = "iw/read iw/module:publish iw/stack:publish";
+        for uri in ["/api/v1/module/promote", "/api/v1/stack/promote"] {
+            assert_eq!(
+                bridge_request(Method::POST, uri, publish_only).await,
+                StatusCode::FORBIDDEN,
+                "{} must need promote",
+                uri
+            );
+        }
+        assert_eq!(
+            bridge_request(
+                Method::PUT,
+                "/api/v1/stack/stable/web/1.0.0/deprecate",
+                publish_only
+            )
+            .await,
             StatusCode::FORBIDDEN
         );
         assert_eq!(
