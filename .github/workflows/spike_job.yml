@@ -1,0 +1,48 @@
+name: Spike job (Reusable)
+
+# SPIKE, never merge. What does job-level continue-on-error do to a job that
+# fails, times out, or never gets a runner?
+on:
+  workflow_call:
+    inputs:
+      runner:
+        required: true
+        type: string
+      command:
+        required: true
+        type: string
+      timeout:
+        required: false
+        type: number
+        default: 5
+      instances:
+        description: JSON array, one job per element
+        required: false
+        type: string
+        default: "[1]"
+
+permissions: {}
+
+jobs:
+  probe:
+    name: Probe (${{ matrix.instance }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout }}
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        instance: ${{ fromJson(inputs.instances) }}
+    steps:
+      - name: Run command
+        env:
+          COMMAND: ${{ inputs.command }}
+        run: bash -c "$COMMAND"
+
+  # Same level as the probe: is it skipped, like docker is today?
+  downstream-inner:
+    name: Downstream (inner)
+    needs: probe
+    runs-on: ubuntu-slim
+    steps:
+      - run: echo "ran"

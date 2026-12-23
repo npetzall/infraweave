@@ -1,0 +1,53 @@
+name: "Spike: timeout"
+
+# SPIKE, never merge. See spike_job.yml.
+on:
+  push:
+    branches: [spike/macos-continue-on-error]
+
+permissions: {}
+
+jobs:
+  spike:
+    name: Spike
+    uses: ./.github/workflows/spike_job.yml
+    with:
+      runner: ubuntu-slim
+      command: sleep 300
+      timeout: 1
+
+  # No if: on purpose. Does it run, or is it skipped?
+  downstream:
+    name: Downstream (outer)
+    needs: spike
+    runs-on: ubuntu-slim
+    steps:
+      - run: echo "ran"
+
+  report:
+    name: Report
+    needs: [spike, downstream]
+    if: ${{ always() }}
+    runs-on: ubuntu-slim
+    permissions:
+      actions: read
+    steps:
+      - name: Report results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SPIKE: ${{ needs.spike.result }}
+          DOWNSTREAM: ${{ needs.downstream.result }}
+        run: |
+          set -euo pipefail
+          {
+            echo "needs.spike.result: $SPIKE"
+            echo "needs.downstream.result: $DOWNSTREAM"
+            echo
+            echo "| Job | Conclusion | Steps | Runner |"
+            echo "|---|---|---|---|"
+            gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq \
+              '.jobs[] | "| \(.name) | \(.conclusion) | \(.steps | length) | \(.runner_name) |"'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=needs results::spike=$SPIKE downstream=$DOWNSTREAM"
