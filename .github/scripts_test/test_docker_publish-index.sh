@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-# Tests docker_publish-index.sh against a throwaway local registry, with builds
-# pushed by digest as docker.yml does. Non-interactive, exits 1 if a check fails.
+# Tests docker_build-images.sh and docker_publish-index.sh, as ci.yml runs them,
+# against a throwaway local registry. Non-interactive, exits 1 if a check fails.
 # Needs Docker, buildx and jq; removes its registry and builder afterwards.
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -25,21 +25,34 @@ PORT=$(docker port "$ID" 5000/tcp | head -1 | sed 's/.*://')
 IMAGE="localhost:$PORT/test/app"
 docker buildx create --name "$ID" --driver docker-container --driver-opt network=host >/dev/null
 # The builder reaches the registry on the Docker host, through the same port.
-mkdir "$WORK/ctx" "$WORK/digests"
-printf 'FROM scratch\nARG TARGETARCH\nLABEL arch=$TARGETARCH\nCOPY f /f\n' > "$WORK/ctx/Dockerfile"
+mkdir "$WORK/ctx"
 echo hi > "$WORK/ctx/f"
-docker buildx inspect --bootstrap "$ID" >/dev/null 2>&1
-build() { # build <arch>
-  docker buildx build --builder "$ID" --platform "linux/$1" --provenance=mode=max --sbom=true \
-    --output "type=image,name=$IMAGE,oci-mediatypes=true,push-by-digest=true,name-canonical=true,push=true" \
-    --metadata-file "$WORK/meta-$1" "$WORK/ctx" >"$WORK/log-$1" 2>&1 || { cat "$WORK/log-$1"; return 1; }
-  jq --arg i "$IMAGE" --arg p "linux/$1" '{image: $i, platform: $p, digest: ."containerimage.digest"}' \
-    "$WORK/meta-$1" > "$WORK/digests/linux-$1.json"
+bake_file() { # bake_file <image> <file to copy>
+  printf 'variable "REGISTRY" {}\nvariable "PLATFORMS" {}\ntarget "%s-multiarch" {\n  context = "%s"\n  dockerfile-inline = "FROM scratch\\nARG TARGETARCH\\nLABEL arch=$TARGETARCH\\nCOPY %s /f"\n  platforms = split(",", PLATFORMS)\n  tags = ["${REGISTRY}/%s:x"]\n  attest = ["type=provenance,mode=max", "type=sbom"]\n}\ngroup "%s" { targets = ["%s-multiarch"] }\n' \
+    "$1" "$WORK/ctx" "$2" "$1" "$1" "$1" > "$WORK/$1.hcl"
 }
-build arm64 & arm64=$!
-build amd64 & amd64=$!
-wait "$arm64"
-wait "$amd64"
+bake_file broken no-such-file
+bake_file app f
+# The broken image comes first: the one after it must still be built.
+IMAGES=$(jq -nc --arg w "$WORK" '["broken", "app", "arm-only"] | map({label: ., name: ., "bake-file": "\($w)/\(.).hcl", platforms: ["linux/amd64", "linux/arm64"]}) | .[2].platforms = ["linux/arm64"] | .[2]."bake-file" = .[1]."bake-file" | .[2].name = "app"')
+docker buildx inspect --bootstrap "$ID" >/dev/null 2>&1
+build() { # build <arch> <images> <push> <digests>
+  BUILDX_BUILDER=$ID BUILDX_BAKE_ENTITLEMENTS_FS=0 BUILDX_NO_DEFAULT_ATTESTATIONS=1 REGISTRY="localhost:$PORT/test" \
+    IMAGES=$2 PLATFORMS="linux/$1" PUSH=$3 DIGESTS_DIR=$4 bash .github/scripts/docker_build-images.sh > "$WORK/log-$1" 2>&1
+}
+good=$(jq -c '.[1:]' <<< "$IMAGES")
+build arm64 "$IMAGES" true "$WORK/all" & arm64=$!
+build amd64 "$good" true "$WORK/all" & amd64=$!
+status=0; wait "$arm64" || status=$?
+check "a broken image fails the job" "$status $(grep -c '^::error::Image .* failed to build' "$WORK/log-arm64")" "1 1"
+status=0; wait "$amd64" || { status=$?; cat "$WORK/log-amd64"; }
+check "good images succeed" "$status" 0
+check "the others are still built, each for its platforms" "$(cd "$WORK/all" && find . -type f | sort | xargs)" \
+  "./app/linux-amd64.json ./app/linux-arm64.json ./arm-only/linux-arm64.json"
+status=0; build amd64 "$good" false "$WORK/none" || status=$?
+check "without push no digests" "$status $([[ -e "$WORK/none" ]] || echo none)" "0 none"
+mkdir "$WORK/digests"
+cp "$WORK/all/app/"*.json "$WORK/digests/"
 
 publish() { # publish <version> <platforms>
   : > "$GITHUB_OUTPUT"

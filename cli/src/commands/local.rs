@@ -38,7 +38,7 @@ const IMAGE_PROXY_IMAGE: &str = "nginx:1.27-alpine";
 /// floci's data directory, shared with the proxy for floci's TLS certificate.
 const FLOCI_DATA_VOLUME: &str = "infraweave-local-floci-data";
 
-/// The image in `repo` published for this CLI version. docker.yml tags images
+/// The image in `repo` published for this CLI version. ci.yml tags images
 /// with the version, '+' replaced by '-'.
 fn published_image(repo: &str) -> String {
     format!("{}:{}", repo, env!("APP_VERSION").replace('+', "-"))

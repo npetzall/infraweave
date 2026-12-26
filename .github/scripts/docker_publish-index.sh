@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# Publishes one image from the per-platform builds docker.yml pushed by digest.
+# Publishes one image from the per-platform builds docker_build-images.sh pushed by digest.
 # Builds nothing, and tags nothing until every platform has been checked.
 #
 #   <image>:<version>         index of all platforms, with their SBOM and provenance

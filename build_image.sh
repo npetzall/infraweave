@@ -7,7 +7,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOCKER_JSON="${SCRIPT_DIR}/.github/vars/default.docker.json"
-PLATFORMS_JSON="${SCRIPT_DIR}/.github/vars/default.platforms.json"
 
 # Command-line flags
 SKIP_BINARY=false
@@ -105,19 +104,9 @@ if [[ ! -f "$DOCKER_JSON" ]]; then
     exit 1
 fi
 
-if [[ ! -f "$PLATFORMS_JSON" ]]; then
-    echo "Error: $PLATFORMS_JSON not found" >&2
-    exit 1
-fi
-
-# Validate JSON files are valid
+# Validate the JSON file
 if ! jq empty "$DOCKER_JSON" 2>/dev/null; then
     echo "Error: $DOCKER_JSON is not valid JSON" >&2
-    exit 1
-fi
-
-if ! jq empty "$PLATFORMS_JSON" 2>/dev/null; then
-    echo "Error: $PLATFORMS_JSON is not valid JSON" >&2
     exit 1
 fi
 
@@ -335,13 +324,14 @@ if [[ ! -f "${SCRIPT_DIR}/${BAKE_FILE}" ]]; then
 fi
 
 # Get the Rust target of the binaries for this platform
-RUST_TARGET=$(jq -r --arg platform "$PLATFORM" \
-    '[.[] | select(.docker == $platform)] | .[0].binaries // empty' "$PLATFORMS_JSON")
-
-if [[ -z "$RUST_TARGET" ]]; then
-    echo "Error: Could not find a platform for $PLATFORM in $PLATFORMS_JSON" >&2
-    exit 1
-fi
+case "$PLATFORM" in
+    linux/arm64) RUST_TARGET=aarch64-unknown-linux-musl ;;
+    linux/amd64) RUST_TARGET=x86_64-unknown-linux-musl ;;
+    *)
+        echo "Error: No Rust target for $PLATFORM" >&2
+        exit 1
+        ;;
+esac
 
 # Extract platform architecture once
 PLATFORM_ARCH=$(extract_platform_arch "$PLATFORM")

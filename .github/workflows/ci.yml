@@ -1,200 +1,945 @@
-name: CI/CD
+name: CI (Reusable)
 
+# Every CI job. The triggers are in small workflows of their own that call this
+# one, so a pull request, a build and a release run the same jobs:
+#   ci_main_on_pr.yml        pull requests to main
+#   ci_main_on_push.yml      pushes to main
+#   ci_main_on_dispatch.yml  manual runs (build, pre-release, release)
+#
+# Keep the jobs in this file instead of calling more workflows: GitHub shortens
+# the names of jobs that are nested deeper, and hides which platform they are for.
+#
+# Jobs that differ only by platform share their steps through YAML anchors: the
+# first job defines them (steps: &binaries), the others refer to them (*binaries).
 on:
   workflow_call:
     secrets: {}
     inputs:
-      release:
-        description: "Whether this is a release build"
+      mode:
+        description: "build, pre-release or release"
+        required: false
+        type: string
+        default: build
+      macos:
+        description: "Also build for macOS. Releases always do"
         required: false
         type: boolean
-        default: false
-      pre_release:
-        description: "Whether this is a pre-release build"
-        required: false
-        type: boolean
-        default: false
+        default: true
       release_branch:
         description: "Branch to treat as the release branch (e.g. main, master)"
         required: true
         type: string
-      profile:
-        description: "Profile from CI_PROFILES for build mode (empty: build). Pull requests and releases always use their own"
-        required: false
-        type: string
-        default: ""
     outputs:
       version:
-        description: "Calculated version from calculate-version job"
-        value: ${{ jobs.calculate-version.outputs.version }}
+        description: "Calculated version"
+        value: ${{ jobs.setup.outputs.version }}
       base_tag:
-        description: "Base tag from calculate-version job"
-        value: ${{ jobs.calculate-version.outputs.base_tag }}
-      docs_binaries:
-        description: "Binaries target to build the docs with"
-        value: ${{ jobs.plan.outputs.docs_binaries }}
-      docs_wheel:
-        description: "Wheel target to build the docs with"
-        value: ${{ jobs.plan.outputs.docs_wheel }}
-      docs_runner:
-        description: "Runner to build the docs on"
-        value: ${{ jobs.plan.outputs.docs_runner }}
-  workflow_dispatch:
-    inputs:
-      release:
-        description: "Whether this is a release build"
-        required: false
-        type: boolean
-        default: false
-      pre_release:
-        description: "Whether this is a pre-release build"
-        required: false
-        type: boolean
-        default: false
-      release_branch:
-        description: "Branch to treat as the release branch (e.g. main, master)"
-        required: false
-        type: string
-        default: "main"
-      profile:
-        description: "Profile from CI_PROFILES for build mode (empty: build). Pull requests and releases always use their own"
-        required: false
-        type: string
-        default: ""
+        description: "Tag the version was calculated from"
+        value: ${{ jobs.setup.outputs.base_tag }}
+
+env:
+  CARGO_TERM_VERBOSE: true
+  # Previously exported by dtolnay/rust-toolchain; set explicitly now that we install via rustup.
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  # GHCR mirror that tests and image builds pull from (pull only, never pushed to from here).
+  # Defaults to the public upstream mirror; set the repository variable
+  # IMAGE_MIRROR_REPOSITORY (lowercase owner/repo) to use your own.
+  DOCKER_IMAGE_MIRROR: ghcr.io/${{ vars.IMAGE_MIRROR_REPOSITORY || 'infraweave-io/infraweave' }}
+  # The end-to-end tests: the integration-tests crate's e2e binary. The e2e job
+  # runs them, the integration shards leave them out.
+  E2E_FILTER: "package(integration-tests) & binary(e2e)"
 
 permissions: {}
 
+# runs-on: the repository variables RUNNERS and RUNNER_DEFAULT can move the jobs
+# that compile or test to other runners. See "Runners" in .github/CI.md.
 jobs:
-  calculate-version:
-    permissions:
-      contents: read
-    uses: ./.github/workflows/calculate-version.yml
-    with:
-      release: ${{ inputs.release || false }}
-      pre_release: ${{ inputs.pre_release || false }}
-      release_branch: ${{ inputs.release_branch }}
-
-  # Picks the platforms (os/arch) and their test suites from CI_PROFILES, and
-  # looks up what each needs to build, so the legs need no setup jobs. See
-  # "Platforms and profiles" in .github/CI.md.
-  plan:
+  setup:
+    name: setup
     runs-on: ubuntu-slim
     permissions:
       contents: read
     outputs:
-      platforms: ${{ steps.plan.outputs.platforms }}
-      docker_images: ${{ steps.plan.outputs.docker_images }}
-      docs_binaries: ${{ steps.plan.outputs.docs_binaries }}
-      docs_wheel: ${{ steps.plan.outputs.docs_wheel }}
-      docs_runner: ${{ steps.plan.outputs.docs_runner }}
-      # Releases always push. Pushes to the release branch and pull requests do
-      # if their variable is set; a fork's pull request can't, its token is
-      # read-only. See "Docker images" in .github/CI.md.
+      version: ${{ steps.version.outputs.version }}
+      base_tag: ${{ steps.version.outputs.base_tag }}
+      images: ${{ steps.images.outputs.images }}
+      linux_bins: ${{ steps.images.outputs.bins }}
+      # Pushed from the release branch by a release or, if PUSH_MAIN_IMAGE is
+      # set, by a push. From pull requests only if PUSH_PR_IMAGE is set, and
+      # never for one from a fork, whose token can't write packages.
       push_images: >-
         ${{
           (github.ref == format('refs/heads/{0}', inputs.release_branch)
-            && (inputs.release || inputs.pre_release
+            && (inputs.mode == 'release' || inputs.mode == 'pre-release'
               || (github.event_name == 'push' && vars.PUSH_MAIN_IMAGE == 'true')))
           || (github.event_name == 'pull_request'
             && github.event.pull_request.head.repo.full_name == github.repository
             && vars.PUSH_PR_IMAGE == 'true')
         }}
     steps:
+      - name: Check for variables that are no longer used
+        if: ${{ vars.TARGETS || vars.BINARIES || vars.PYTHON_WHEELS }}
+        run: |
+          echo "::error::The repository variables TARGETS, BINARIES and PYTHON_WHEELS are no longer used. Delete them, and change the platforms in ci.yml instead. See .github/CI.md"
+          exit 1
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup plan
-        id: plan
+      - name: List images and binaries
+        id: images
         env:
-          # The profile input can't replace pr or release: a release must
-          # build everything.
-          PROFILE: ${{ github.event_name == 'pull_request' && 'pr' || ((inputs.release || inputs.pre_release) && 'release' || (inputs.profile || 'build')) }}
-          PLATFORMS: ${{ vars.PLATFORMS }}
-          CI_PROFILES: ${{ vars.CI_PROFILES }}
-          # No longer used, passed on so that the script can say so.
-          TARGETS: ${{ vars.TARGETS }}
-          BINARIES: ${{ vars.BINARIES }}
-          PYTHON_WHEELS: ${{ vars.PYTHON_WHEELS }}
           DOCKER_IMAGES: ${{ vars.DOCKER_IMAGES }}
-          RUNNERS: ${{ vars.RUNNERS }}
-          RUNNER_DEFAULT: ${{ vars.RUNNER_DEFAULT }}
-        run: .github/scripts/ci_setup-plan.sh
+        run: .github/scripts/docker_list-images.sh
+
+      # In its own folder: on a pull request this is the head commit, while the
+      # images above are read from the merge commit, like everything that is built.
+      - name: Checkout code (history, no blobs)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: history
+          fetch-depth: 0
+          fetch-tags: true
+          filter: blob:none  # Don't fetch file contents, only commits
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+      - name: Calculate version and count commits
+        id: version
+        env:
+          VERSION_STABLE: ${{ vars.VERSION_STABLE || 'false' }}
+          IS_FORK: ${{ github.repository != 'infraweave-io/infraweave'}}
+          IS_PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
+          IS_RELEASE: ${{ inputs.mode == 'release' || inputs.mode == 'pre-release' }}
+          IS_PRE_RELEASE: ${{ inputs.mode == 'pre-release' }}
+          CURRENT_BRANCH: ${{ github.ref_name }}
+          RELEASE_BRANCH: ${{ inputs.release_branch }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        working-directory: history
+        run: bash .github/scripts/calculate-version.sh
+
+  # ---------------------------------------------------------------- Checks ----
 
   lint:
+    name: lint
+    runs-on: ${{ fromJson(vars.RUNNERS || '{}')['lint'] || vars.RUNNER_DEFAULT || 'ubuntu-24.04-arm' }}
     permissions:
       contents: read
-    uses: ./.github/workflows/lint.yml
+    env:
+      K8S_OPENAPI_ENABLED_VERSION: v1.33
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: ./.github/actions/setup-rust
+
+      - name: Run fmt
+        run: cargo fmt --check
+
+      - name: Check Cargo.lock up to date
+        if: ${{ !cancelled() }}
+        id: check-cargo-lock
+        run: cargo update --workspace --locked --quiet
+
+      - name: Rust Cache
+        if: ${{ !cancelled() && steps.check-cargo-lock.outcome == 'success' }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "lint"
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+      # -q: this workflow sets CARGO_TERM_VERBOSE, which would print every compiler call.
+      - name: Run clippy
+        if: ${{ !cancelled() && steps.check-cargo-lock.outcome == 'success' }}
+        run: cargo clippy --locked --workspace -q --no-deps --all-targets
+
+  cargo-deny:
+    name: cargo-deny
+    runs-on: ${{ fromJson(vars.RUNNERS || '{}')['cargo-deny'] || vars.RUNNER_DEFAULT || 'ubuntu-24.04-arm' }}
+    permissions:
+      contents: read
+    env:
+      DENY_VERSION: 0.20.2
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: ./.github/actions/setup-rust
+
+      # Holds the installed cargo-deny.
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # With the version: a cache that matches exactly is not saved again, so
+          # a new version would be compiled on every run.
+          shared-key: "cargo-deny-${{ env.DENY_VERSION }}"
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+      - name: Install cargo-deny
+        run: cargo install "cargo-deny@$DENY_VERSION" --locked
+
+      - name: Run cargo deny check advisories
+        run: cargo deny check advisories --show-stats --hide-inclusion-graph
+
+      - name: Run cargo deny check bans licenses sources
+        run: cargo deny check bans licenses sources --show-stats --hide-inclusion-graph
+
+  # -------------------------------------------------------------- Binaries ----
+
+  # For Linux with cross on x64, for every architecture. Otherwise native.
+  arm64-binaries:
+    name: arm64 binaries
+    needs: setup
+    runs-on: ${{ fromJson(vars.RUNNERS || '{}')['binaries:linux-arm64-musl'] || vars.RUNNER_DEFAULT || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    env:
+      # The Dockerfiles copy binaries/<bin>-linux-<arch>-musl.
+      NAME: linux-arm64-musl
+      BUILD_TARGET: aarch64-unknown-linux-musl
+      BINS: ${{ needs.setup.outputs.linux_bins }}
+      VERSION: ${{ needs.setup.outputs.version }}
+      K8S_OPENAPI_ENABLED_VERSION: v1.33
+    steps: &binaries
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: ${{ env.BUILD_TARGET }}
+
+      - &set-version
+        name: Set version in Cargo.toml
+        shell: bash
+        run: |
+          cargo update --workspace --locked --quiet
+          sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+          rm -f Cargo.toml.bak
+          cargo update --workspace --offline
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "deps-${{ env.BUILD_TARGET }}"
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          cache-bin: ${{ runner.os != 'macOS' }}
+
+      - name: Install cross
+        if: runner.os == 'Linux'
+        run: cargo install cross --git https://github.com/cross-rs/cross --rev 49cd054de9b832dfc11a4895c72b0aef533b5c6a
+
+      - name: Build
+        env:
+          BUILD_TOOL: ${{ runner.os == 'Linux' && 'cross' || 'cargo' }}
+        run: |
+          args=()
+          for bin in $BINS; do args+=(--bin "$bin"); done
+          "$BUILD_TOOL" build --release --locked --target "$BUILD_TARGET" "${args[@]}"
+
+      - name: Prepare artifact
+        run: |
+          mkdir -p release
+          for bin in $BINS; do
+            cp "target/$BUILD_TARGET/release/$bin" "release/$bin-$NAME"
+          done
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries-${{ env.NAME }}
+          path: release/*
+          retention-days: 14
+
+  amd64-binaries:
+    name: amd64 binaries
+    needs: setup
+    runs-on: ${{ fromJson(vars.RUNNERS || '{}')['binaries:linux-amd64-musl'] || vars.RUNNER_DEFAULT || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    env:
+      NAME: linux-amd64-musl
+      BUILD_TARGET: x86_64-unknown-linux-musl
+      BINS: ${{ needs.setup.outputs.linux_bins }}
+      VERSION: ${{ needs.setup.outputs.version }}
+      K8S_OPENAPI_ENABLED_VERSION: v1.33
+    steps: *binaries
+
+  macos-binaries:
+    name: macos binaries
+    needs: setup
+    if: ${{ inputs.macos || inputs.mode != 'build' }}
+    runs-on: ${{ fromJson(vars.RUNNERS || '{}')['binaries:macos-arm64'] || 'macos-latest' }}
+    permissions:
+      contents: read
+    env:
+      NAME: macos-arm64
+      BUILD_TARGET: aarch64-apple-darwin
+      BINS: cli
+      VERSION: ${{ needs.setup.outputs.version }}
+      K8S_OPENAPI_ENABLED_VERSION: v1.33
+    steps: *binaries
+
+  # --------------------------------------------------------- Python package ----
+
+  arm64-wheel:
+    name: arm64 wheel
+    needs: setup
+    runs-on: ${{ fromJson(vars.RUNNERS || '{}')['wheels:linux-arm64'] || 'ubuntu-24.04-arm' }}
+    permissions:
+      contents: read
+    env:
+      NAME: linux-arm64
+      BUILD_TARGET: aarch64-unknown-linux-gnu
+      VERSION: ${{ needs.setup.outputs.version }}
+    steps: &wheel
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        id: rust
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: ${{ env.BUILD_TARGET }}
+
+      - *set-version
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "wheels-${{ env.BUILD_TARGET }}"
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          cache-bin: ${{ runner.os != 'macOS' }}
+
+      - &update-pyproject
+        name: Update pyproject.toml
+        shell: bash
+        run: |
+          sed -i.bak 's/maturin==[0-9][0-9.]*/maturin==1.11.5/' infraweave_py/pyproject.toml
+          sed -i.bak 's/^version = ".*"/dynamic = ["version"]/' infraweave_py/pyproject.toml
+          rm -f infraweave_py/pyproject.toml.bak
+
+      # The manylinux container installs its own Rust. Name the version, so it
+      # does not install from rust-toolchain.toml with the developer profile.
+      - name: Build wheels (linux)
+        if: runner.os == 'Linux'
+        uses: PyO3/maturin-action@777bae81f5815a42f801f333e24216de636a5001
+        with:
+          rust-toolchain: ${{ steps.rust.outputs.toolchain }}
+          target: ${{ env.BUILD_TARGET }}
+          args: --release --out dist -i python3.11 python3.12 python3.13 --auditwheel repair --manifest-path infraweave_py/Cargo.toml
+          manylinux: "2_28"
+          before-script-linux: which yum &> /dev/null && yum install -y perl-core
+
+      - name: Build wheels (macos)
+        if: runner.os == 'macOS'
+        uses: PyO3/maturin-action@777bae81f5815a42f801f333e24216de636a5001
+        with:
+          target: ${{ env.BUILD_TARGET }}
+          args: --release --out dist -i python3.11 python3.12 python3.13 --manifest-path infraweave_py/Cargo.toml
+
+      - name: Upload wheels
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheels-maturin-action-${{ env.NAME }}
+          path: dist
+          retention-days: 14
+
+  amd64-wheel:
+    name: amd64 wheel
+    needs: setup
+    runs-on: ${{ fromJson(vars.RUNNERS || '{}')['wheels:linux-amd64'] || vars.RUNNER_DEFAULT || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    env:
+      NAME: linux-amd64
+      BUILD_TARGET: x86_64-unknown-linux-gnu
+      VERSION: ${{ needs.setup.outputs.version }}
+    steps: *wheel
+
+  macos-wheel:
+    name: macos wheel
+    needs: setup
+    if: ${{ inputs.macos || inputs.mode != 'build' }}
+    runs-on: ${{ fromJson(vars.RUNNERS || '{}')['wheels:macos-arm64'] || 'macos-latest' }}
+    permissions:
+      contents: read
+    env:
+      NAME: macos-arm64
+      BUILD_TARGET: aarch64-apple-darwin
+      VERSION: ${{ needs.setup.outputs.version }}
+    steps: *wheel
+
+  # The source distribution, the same for every platform.
   sdist:
-    needs: calculate-version
+    name: sdist
+    needs: setup
+    runs-on: ubuntu-latest
     permissions:
       contents: read
-    uses: ./.github/workflows/sdist.yml
-    with:
-      version: ${{ needs.calculate-version.outputs.version }}
+    env:
+      VERSION: ${{ needs.setup.outputs.version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-  # One leg per platform, skipped if the profile doesn't select it. Fixed jobs
-  # instead of a matrix: GitHub draws everything inside a matrix as one block.
-  # The legs don't wait for each other. A new platform also goes in LEGS in
-  # ci_setup-plan.sh and in the needs of docker-publish.
-  linux-arm64:
-    needs: [calculate-version, plan]
-    if: ${{ fromJson(needs.plan.outputs.platforms)['linux-arm64'] != null }}
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: ./.github/actions/setup-rust
+
+      - *set-version
+
+      - *update-pyproject
+
+      - name: Build sdist
+        uses: PyO3/maturin-action@777bae81f5815a42f801f333e24216de636a5001
+        with:
+          command: sdist
+          args: --out dist --manifest-path infraweave_py/Cargo.toml
+
+      - name: Upload sdist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheels-sdist
+          path: dist
+
+  # ----------------------------------------------------------------- Tests ----
+
+  # Compiles every test into one nextest archive. The jobs below run it, so they
+  # need runners of the same architecture. Only e2e needs Rust.
+  arm64-build-tests:
+    name: arm64 build-tests
+    runs-on: ${{ fromJson(vars.RUNNERS || '{}')['build-tests:linux-arm64'] || fromJson(vars.RUNNERS || '{}')['build-tests'] || vars.RUNNER_DEFAULT || 'ubuntu-24.04-arm' }}
+    permissions:
+      contents: read
+    env:
+      K8S_OPENAPI_ENABLED_VERSION: v1.33
+      # Keep in step with .config/nextest.toml.
+      NEXTEST_VERSION: 0.9.152
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Free up disk space
+        uses: ./.github/actions/free-disk-space
+        with:
+          level: "standard"
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: ./.github/actions/setup-rust
+
+      - name: Check Cargo.lock up to date
+        run: cargo update --workspace --locked --quiet
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "test"
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          cache-bin: ${{ runner.os != 'macOS' }}
+
+      - name: Install nextest
+        run: cargo install cargo-nextest --version ${{ env.NEXTEST_VERSION }} --locked
+
+      - name: Build nextest archive
+        run: cargo nextest archive --archive-file nextest-archive.tar.zst --cargo-profile ci-tests --locked
+
+      # The jobs that run the archive use this same nextest.
+      - name: Add nextest
+        run: cp "$(command -v cargo-nextest)" cargo-nextest
+
+      - name: Upload nextest archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-archive-linux-arm64
+          path: |
+            cargo-nextest
+            nextest-archive.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
+  arm64-unit:
+    name: arm64 unit
+    needs: arm64-build-tests
+    runs-on: ${{ fromJson(vars.RUNNERS || '{}')['unit-tests:linux-arm64'] || fromJson(vars.RUNNERS || '{}')['unit-tests'] || vars.RUNNER_DEFAULT || 'ubuntu-24.04-arm' }}
+    permissions:
+      contents: read
+    env:
+      # syft image for --generate-sbom (utils/src/terraform.rs), from the same mirror
+      INFRAWEAVE_SYFT_IMAGE: ghcr.io/${{ vars.IMAGE_MIRROR_REPOSITORY || 'infraweave-io/infraweave' }}/syft:v1.44.0
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - &tofu-version
+        name: Read OpenTofu version
+        # Single source of truth: .tofu-version. Also sets the OpenTofu image
+        # for run_terraform_provider_lock, from the same mirror.
+        run: |
+          TOFU_VERSION=$(tr -d '[:space:]' < .tofu-version)
+          echo "TOFU_VERSION=${TOFU_VERSION}" >> "$GITHUB_ENV"
+          echo "INFRAWEAVE_TF_IMAGE=${DOCKER_IMAGE_MIRROR,,}/opentofu:${TOFU_VERSION}" >> "$GITHUB_ENV"
+
+      - &setup-tofu
+        name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1.0.8
+        with:
+          tofu_version: ${{ env.TOFU_VERSION }}
+
+      # The archive and the cargo-nextest that made it. Artifacts lose the
+      # executable bit.
+      - &download-tests
+        name: Download tests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-archive-linux-arm64
+
+      - &nextest-executable
+        name: Make nextest executable
+        run: chmod +x cargo-nextest
+
+      # Unit tests plus the hermetic integration-test targets of every crate
+      # except integration-tests (which needs Docker and runs in its own job).
+      - name: Run unit tests
+        env:
+          # The chat eval suite talks to a stub API on loopback; keep it off any proxy.
+          NO_PROXY: 127.0.0.1,localhost
+        run: >-
+          ./cargo-nextest nextest run --archive-file nextest-archive.tar.zst
+          -E "kind(lib) + kind(bin) + (kind(test) - package(integration-tests))"
+
+  arm64-integration-aws:
+    name: arm64 integration aws (${{ matrix.shard.name }})
+    needs: arm64-build-tests
+    runs-on: ${{ fromJson(vars.RUNNERS || '{}')['integration-test:linux-arm64'] || fromJson(vars.RUNNERS || '{}')['integration-test'] || vars.RUNNER_DEFAULT || 'ubuntu-24.04-arm' }}
+    permissions:
+      contents: read
+      packages: read
+    strategy: &shards
+      fail-fast: false
+      matrix:
+        # Split by test module so the heavy tests divide evenly and each shared
+        # fixture (one per module) is seeded on one runner only.
+        # The repository variable TEST_SHARDS (JSON array of {name, filter})
+        # replaces this default split, e.g. more shards on smaller runners.
+        # Its filters together must select every integration test exactly
+        # once; see .github/CI.md.
+        shard: >-
+          ${{ fromJson(vars.TEST_SHARDS || '[
+            {"name":"operator-runner","filter":"package(integration-tests) & (test(/^operator::/) | test(/^runner::/) | test(/^cli_http::/) | test(/deprecation/))"},
+            {"name":"stack-module","filter":"package(integration-tests) - (test(/^operator::/) | test(/^runner::/) | test(/^cli_http::/) | test(/deprecation/))"}
+          ]') }}
+    env:
+      PROVIDER: aws
+      AWS_ACCESS_KEY_ID: dummy
+      AWS_SECRET_ACCESS_KEY: dummy
+      AWS_REGION: us-west-2
+      INFRAWEAVE_ENV: dev
+      INFRAWEAVE_API_FUNCTION: function
+      TEST_MODE: "true"
+      CONCURRENCY_LIMIT: "1"
+      FILTER: ${{ matrix.shard.filter }}
+      # syft image for --generate-sbom (utils/src/terraform.rs), from the same mirror
+      INFRAWEAVE_SYFT_IMAGE: ghcr.io/${{ vars.IMAGE_MIRROR_REPOSITORY || 'infraweave-io/infraweave' }}/syft:v1.44.0
+    steps: &integration
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - *tofu-version
+
+      - *setup-tofu
+
+      - &docker-login
+        name: Docker Login
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - *download-tests
+
+      - *nextest-executable
+
+      - name: Run nextest
+        # The end-to-end tests run in the e2e job. One test job per vCPU; more
+        # only slows every test down.
+        run: |
+          export INFRAWEAVE_DOWNLOAD_CACHE_DIR="$RUNNER_TEMP/download-cache"
+          export TF_PLUGIN_CACHE_DIR="$RUNNER_TEMP/tf-plugin-cache"
+          mkdir -p "$INFRAWEAVE_DOWNLOAD_CACHE_DIR" "$TF_PLUGIN_CACHE_DIR"
+          ./cargo-nextest nextest run --archive-file nextest-archive.tar.zst --profile ci \
+            -E "($FILTER) - ($E2E_FILTER)" -j "${{ vars.TEST_JOBS || 4 }}"
+
+      - name: Upload JUnit report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-linux-arm64-${{ env.PROVIDER }}-${{ matrix.shard.name }}
+          # Written under the workspace's target dir, not the extracted archive.
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+
+      - name: Disk usage
+        # No disk cleanup in this job; shows the headroom left after the tests.
+        if: ${{ !cancelled() }}
+        run: |
+          df -h /
+          docker system df
+
+  arm64-integration-azure:
+    name: arm64 integration azure (${{ matrix.shard.name }})
+    needs: arm64-build-tests
+    runs-on: ${{ fromJson(vars.RUNNERS || '{}')['integration-test:linux-arm64'] || fromJson(vars.RUNNERS || '{}')['integration-test'] || vars.RUNNER_DEFAULT || 'ubuntu-24.04-arm' }}
+    permissions:
+      contents: read
+      packages: read
+    strategy: *shards
+    env:
+      PROVIDER: azure
+      AZURE_CLIENT_ID: dummy
+      AZURE_CLIENT_SECRET: dummy
+      AZURE_TENANT_ID: dummy
+      REGION: westus2
+      INFRAWEAVE_ENV: dev
+      INFRAWEAVE_API_FUNCTION: function
+      TEST_MODE: "true"
+      CONCURRENCY_LIMIT: "1"
+      FILTER: ${{ matrix.shard.filter }}
+      # syft image for --generate-sbom (utils/src/terraform.rs), from the same mirror
+      INFRAWEAVE_SYFT_IMAGE: ghcr.io/${{ vars.IMAGE_MIRROR_REPOSITORY || 'infraweave-io/infraweave' }}/syft:v1.44.0
+    steps: *integration
+
+  # InfraWeave's own Terraform (terraform/aws) installed into floci with IAM
+  # enforcement on, and tested end to end. AWS only: there is no Azure install
+  # to test yet.
+  arm64-e2e:
+    name: arm64 e2e
+    needs: [arm64-build-tests, arm64-binaries]
+    # The runner must have the architecture of the nextest archive and of the binaries.
+    runs-on: ${{ fromJson(vars.RUNNERS || '{}')['e2e:linux-arm64'] || fromJson(vars.RUNNERS || '{}')['e2e'] || vars.RUNNER_DEFAULT || 'ubuntu-24.04-arm' }}
+    permissions:
+      contents: read
+      packages: read
+    env:
+      BINARIES_TARGET: linux-arm64-musl
+    steps:
+      # A runner override can put this job on another architecture.
+      - name: Check that the binaries match this runner
+        run: |
+          case "$RUNNER_ARCH:$BINARIES_TARGET" in
+            ARM64:*arm64* | X64:*amd64*) ;;
+            *) echo "::error::Binaries for $BINARIES_TARGET don't run on a $RUNNER_ARCH runner. Fix RUNNERS / RUNNER_DEFAULT"; exit 1 ;;
+          esac
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Read OpenTofu version
+        run: echo "TOFU_VERSION=$(tr -d '[:space:]' < .tofu-version)" >> "$GITHUB_ENV"
+
+      # The tests build terraform_runner/fasttime, which is not in the archive.
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: ./.github/actions/setup-rust
+
+      - *setup-tofu
+
+      - *docker-login
+
+      - *download-tests
+
+      - *nextest-executable
+
+      - name: Download binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries-${{ env.BINARIES_TARGET }}
+          path: ${{ runner.temp }}/binaries
+
+      - name: Run nextest
+        run: |
+          export TF_PLUGIN_CACHE_DIR="$RUNNER_TEMP/tf-plugin-cache"
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
+          ./cargo-nextest nextest run --archive-file nextest-archive.tar.zst --profile ci \
+            -E "$E2E_FILTER" -j 4
+        env:
+          PROVIDER: aws
+          INFRAWEAVE_INTERNAL_API_BINARY: ${{ runner.temp }}/binaries/internal-api-aws-unified-${{ env.BINARIES_TARGET }}
+          INFRAWEAVE_RUNNER_BINARY: ${{ runner.temp }}/binaries/terraform_runner-${{ env.BINARIES_TARGET }}
+
+      - name: Upload JUnit report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-linux-arm64-e2e-aws
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- Images ----
+
+  # Builds every image for one platform. When pushing, they are uploaded by
+  # digest without a tag; publish-images tags them.
+  arm64-images:
+    name: arm64 images
+    needs: [setup, arm64-binaries]
+    if: ${{ needs.setup.outputs.images != '[]' }}
+    runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
       packages: write
-    uses: ./.github/workflows/platform.yml
-    with:
-      version: ${{ needs.calculate-version.outputs.version }}
-      push_images: ${{ needs.plan.outputs.push_images == 'true' }}
-      platform: ${{ toJson(fromJson(needs.plan.outputs.platforms)['linux-arm64']) }}
+    env:
+      ARCH: arm64
+      IMAGES: ${{ needs.setup.outputs.images }}
+      INPUT_VERSION: ${{ needs.setup.outputs.version }}
+      PUSH: ${{ needs.setup.outputs.push_images }}
+    steps: &images
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-  linux-amd64:
-    needs: [calculate-version, plan]
-    if: ${{ fromJson(needs.plan.outputs.platforms)['linux-amd64'] != null }}
+      - name: Download binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries-linux-${{ env.ARCH }}-musl
+          path: binaries
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          cache-binary: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+      - *docker-login
+
+      # Tags don't allow "+", image names no upper case.
+      - name: "Build images, push: ${{ env.PUSH }}"
+        env:
+          PLATFORMS: linux/${{ env.ARCH }}
+          IMAGE_MIRROR: ${{ env.DOCKER_IMAGE_MIRROR }}
+          DIGESTS_DIR: ${{ runner.temp }}/digests
+          BUILDX_NO_DEFAULT_ATTESTATIONS: 1
+        run: |
+          VERSION="${INPUT_VERSION//+/-}"
+          REGISTRY="ghcr.io/${GITHUB_REPOSITORY,,}"
+          TOFU_VERSION=$(tr -d '[:space:]' < .tofu-version)
+          export VERSION REGISTRY TOFU_VERSION
+          .github/scripts/docker_build-images.sh
+
+      # Also if an image failed: a pull request still gets the others.
+      - name: Upload image digests
+        if: ${{ !cancelled() && env.PUSH == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-digests.linux-${{ env.ARCH }}
+          path: ${{ runner.temp }}/digests
+          overwrite: true
+          retention-days: 14
+
+  amd64-images:
+    name: amd64 images
+    needs: [setup, amd64-binaries]
+    if: ${{ needs.setup.outputs.images != '[]' }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-    uses: ./.github/workflows/platform.yml
-    with:
-      version: ${{ needs.calculate-version.outputs.version }}
-      push_images: ${{ needs.plan.outputs.push_images == 'true' }}
-      platform: ${{ toJson(fromJson(needs.plan.outputs.platforms)['linux-amd64']) }}
+    env:
+      ARCH: amd64
+      IMAGES: ${{ needs.setup.outputs.images }}
+      INPUT_VERSION: ${{ needs.setup.outputs.version }}
+      PUSH: ${{ needs.setup.outputs.push_images }}
+    steps: *images
 
-  macos-arm64:
-    needs: [calculate-version, plan]
-    if: ${{ fromJson(needs.plan.outputs.platforms)['macos-arm64'] != null }}
+  # ------------------------------------------------------------------ Docs ----
+
+  # Builds the site with the binary and wheel from above. release.yml deploys it.
+  docs:
+    name: docs
+    needs: [arm64-binaries, arm64-wheel]
+    runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
-      packages: write
-    uses: ./.github/workflows/platform.yml
-    with:
-      version: ${{ needs.calculate-version.outputs.version }}
-      push_images: ${{ needs.plan.outputs.push_images == 'true' }}
-      platform: ${{ toJson(fromJson(needs.plan.outputs.platforms)['macos-arm64']) }}
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # Fetch all history for git-based plugins
 
-  # Fan-in: tags the images the legs already built and uploaded. No leg may have
-  # failed (skipped is fine) and lint must be green, except on pull requests:
-  # there they only need to be finished, so a change can be tried out while its
-  # tests fail.
-  docker-publish:
-    needs: [calculate-version, plan, lint, linux-arm64, linux-amd64, macos-arm64]
+      - name: Set up Python
+        uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4
+        with:
+          python-version: 3.12
+
+      - name: Download CLI binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries-linux-arm64-musl
+          path: bin
+
+      - name: Download Python wheels
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheels-maturin-action-linux-arm64
+          path: wheels
+
+      - name: Create virtual environment
+        run: python -m venv .venv
+
+      - name: Activate venv & install deps
+        run: |
+          source .venv/bin/activate
+          pip install --require-hashes --only-binary :all: -r docs/requirements.txt
+          pip install --no-deps --no-build-isolation -e .
+          pip install --no-deps --no-index --only-binary :all: --find-links wheels infraweave
+
+      - name: Generate CLI documentation
+        env:
+          CLI: bin/cli-linux-arm64-musl
+        run: |
+          chmod +x "$CLI"
+          PROVIDER=none "./$CLI" generate-docs > docs/cli-reference.md
+
+      - name: Build MkDocs site
+        run: |
+          source .venv/bin/activate
+          mkdocs build --site-dir site
+        env:
+          PROVIDER: none
+          PDOC_BUILD: "1"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload docs as Pages artifact
+        if: ${{ inputs.mode == 'release' && github.ref == format('refs/heads/{0}', inputs.release_branch) }}
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: site
+
+      - name: Upload preview artifact
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-preview
+          path: site
+          retention-days: 7
+
+      - name: Comment PR with preview link
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # Sticky comment: update the previous preview comment instead of adding a new one per run
+          marker='<!-- docs-preview -->'
+          cat > preview-comment.md <<EOF
+          ${marker}
+          ## Documentation Preview
+
+          The documentation has been built successfully!
+
+          **Preview artifact:** Download from [workflow run](${RUN_URL})
+
+          To view the preview:
+          1. Download the \`docs-preview\` artifact from the workflow run
+          2. Extract the zip file
+          3. Open \`index.html\` in your browser or serve it with \`python -m http.server\`
+
+          _Note: The live site is updated on the next release._
+          EOF
+
+          comment_id=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --paginate \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"${marker}\"))) | .id" \
+            | head -n1)
+
+          if [ -n "${comment_id}" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" -F body=@preview-comment.md
+          else
+            gh pr comment "${PR}" --repo "${GITHUB_REPOSITORY}" --body-file preview-comment.md
+          fi
+
+  # --------------------------------------------------------------- Publish ----
+
+  # Tags the uploaded images, builds nothing. A failed run publishes nothing,
+  # except on a pull request, to let you try out unfinished work.
+  # One job per image: attesting to the registry takes one image at a time.
+  publish-images:
+    name: publish ${{ matrix.label }}
+    needs:
+      - setup
+      - lint
+      - cargo-deny
+      - arm64-binaries
+      - amd64-binaries
+      - macos-binaries
+      - arm64-wheel
+      - amd64-wheel
+      - macos-wheel
+      - sdist
+      - arm64-build-tests
+      - arm64-unit
+      - arm64-integration-aws
+      - arm64-integration-azure
+      - arm64-e2e
+      - arm64-images
+      - amd64-images
+      - docs
     if: >-
       ${{
         !cancelled()
-        && needs.plan.outputs.push_images == 'true'
-        && needs.plan.outputs.docker_images != '[]'
-        && needs.plan.result == 'success'
-        && needs.calculate-version.result == 'success'
+        && needs.setup.result == 'success'
+        && needs.setup.outputs.push_images == 'true'
+        && needs.setup.outputs.images != '[]'
         && (github.event_name == 'pull_request'
           || !(contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')))
       }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
-    uses: ./.github/workflows/docker-publish.yml
-    with:
-      version: ${{ needs.calculate-version.outputs.version }}
-      images: ${{ needs.plan.outputs.docker_images }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.setup.outputs.images) }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download image digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-digests.*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - *docker-login
+
+      - name: Create index and tags
+        id: publish
+        env:
+          DIGESTS_DIR: ${{ runner.temp }}/digests/${{ matrix.label }}
+          PLATFORMS: ${{ join(matrix.platforms, ',') }}
+          VERSION: ${{ needs.setup.outputs.version }}
+        run: .github/scripts/docker_publish-index.sh
+
+      # Signed SLSA build provenance for the multi-arch index, pushed to GHCR as
+      # an OCI referrer next to the image (the index itself is not modified),
+      # so registry-side tools like cosign or Kyverno can find it.
+      # Verify with: gh attestation verify oci://<image>:<tag> --repo <owner>/<repo>
+      - name: Attest multi-arch image
+        if: ${{ github.event_name != 'pull_request' }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.publish.outputs.image }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      # Per-arch images (what Lambda/Fargate run). push-to-registry takes one
+      # subject per call, so these are signed together and stored in GitHub.
+      - name: Attest per-arch images
+        if: ${{ github.event_name != 'pull_request' }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: per-arch-digests.txt

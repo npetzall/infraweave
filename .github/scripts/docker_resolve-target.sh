@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# Finds what docker.yml builds for one image.
+# Finds what docker_build-images.sh builds for one image.
 # A bake file defines a "-multiarch" target (with SBOM and provenance) and
 # "-per-arch" ones, which only build_image.sh needs. CI builds the first; an
 # image with a single target has just that one.
