@@ -1,0 +1,195 @@
+# SPIKE, not for merging. How much faster is a native arm64 musl build, with
+# OpenSSL still in, and where does the time go? Nothing is cached between runs.
+name: Spike arm64 timing
+
+on:
+  push:
+    branches: [spike/arm64-musl-timing]
+
+permissions: {}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  K8S_OPENAPI_ENABLED_VERSION: v1.33
+  TARGET: aarch64-unknown-linux-musl
+  BINS: >-
+    --bin cli --bin gitops --bin internal-api-aws-unified --bin internal-api-local
+    --bin infraweave-chat --bin operator --bin reconciler --bin terraform_runner
+
+jobs:
+  time:
+    name: ${{ matrix.variant.name }} (${{ matrix.repeat }})
+    runs-on: ${{ matrix.variant.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        repeat: [1, 2, 3]
+        variant:
+          # What CI does today. cross links in its container, so no link times.
+          - { name: cross-openssl, runner: ubuntu-latest, tool: cross, lld: false }
+          - { name: native-openssl, runner: ubuntu-24.04-arm, tool: cargo, lld: false }
+          - { name: native-openssl-lld, runner: ubuntu-24.04-arm, tool: cargo, lld: true }
+    env:
+      VARIANT: ${{ matrix.variant.name }}
+      REPEAT: ${{ matrix.repeat }}
+      TOOL: ${{ matrix.variant.tool }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: ${{ env.TARGET }}
+
+      - name: Describe the runner
+        run: &describe |
+          model=$(lscpu | sed -nE 's/^Model name: *//p' | head -1)
+          echo "CPU=$model" >> "$GITHUB_ENV"
+          echo "$model, $(nproc) cpus"; free -g; cc --version; ld --version
+
+      - name: Install cross
+        if: matrix.variant.tool == 'cross'
+        run: cargo install cross --git https://github.com/cross-rs/cross --rev 49cd054de9b832dfc11a4895c72b0aef533b5c6a
+
+      # On arm64 the cc crate looks for aarch64-linux-musl-gcc, which musl-tools
+      # does not ship. The linker wrapper calls cc, as rustc would.
+      - name: Install musl-tools
+        if: matrix.variant.tool == 'cargo'
+        env:
+          LLD: ${{ matrix.variant.lld && 'lld' || '' }}
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086 # LLD can be empty
+          sudo apt-get install -y --no-install-recommends musl-tools $LLD
+          echo "CC_aarch64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=$GITHUB_WORKSPACE/.github/timing/timed-gcc" >> "$GITHUB_ENV"
+          if [[ -n "$LLD" ]]; then touch .github/timing/use-lld; fi
+
+      # A throwaway crate: pulls the cross image, so that no download is timed.
+      - name: Warm up
+        run: |
+          cargo fetch --locked --target "$TARGET"
+          mkdir -p "$RUNNER_TEMP/probe/src"
+          cd "$RUNNER_TEMP/probe"
+          printf '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n' > Cargo.toml
+          echo 'fn main() {}' > src/main.rs
+          "$TOOL" build --release --target "$TARGET"
+          rm -f "$GITHUB_WORKSPACE/.github/timing/link.log"
+
+      - name: Cold build
+        run: |
+          start=$SECONDS
+          # shellcheck disable=SC2086 # BINS holds several arguments
+          "$TOOL" build --release --locked --timings --target "$TARGET" $BINS
+          echo "SECONDS_TAKEN=$((SECONDS - start))" >> "$GITHUB_ENV"
+
+      - name: Report cold build
+        run: |
+          python3 .github/timing/report.py build cold "$SECONDS_TAKEN"
+          cp target/cargo-timings/cargo-timing.html cold.html
+
+      # What a run with a warm cache does: rust-cache keeps the dependencies and
+      # drops the workspace crates.
+      - name: Warm build
+        run: |
+          git ls-files -z '*.rs' | xargs -0 touch
+          start=$SECONDS
+          # shellcheck disable=SC2086 # BINS holds several arguments
+          "$TOOL" build --release --locked --timings --target "$TARGET" $BINS
+          echo "SECONDS_TAKEN=$((SECONDS - start))" >> "$GITHUB_ENV"
+
+      - name: Report warm build
+        run: |
+          python3 .github/timing/report.py build warm "$SECONDS_TAKEN"
+          cp target/cargo-timings/cargo-timing.html warm.html
+
+      # The images copy these into distroless and Alpine, so they must not need a
+      # dynamic loader.
+      - name: Check that the binaries are static and start
+        if: matrix.variant.tool == 'cargo'
+        run: |
+          for bin in ${BINS//--bin/}; do
+            headers=$(readelf --program-headers --wide "target/$TARGET/release/$bin")
+            if grep -q INTERP <<< "$headers"; then
+              echo "::error::$bin is dynamically linked"
+              exit 1
+            fi
+          done
+          "target/$TARGET/release/cli" --version
+
+      - name: Upload timing reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: timing-${{ matrix.variant.name }}-${{ matrix.repeat }}
+          path: |
+            cold.html
+            warm.html
+          retention-days: 14
+
+  # Apart from the timed builds, because this one is slower. One job at a time
+  # (-j 1), so that a crate's time doesn't include waiting for the others.
+  profile:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      VARIANT: profile
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: ${{ env.TARGET }}
+
+      - name: Describe the runner
+        run: *describe
+
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Report duplicate crates
+        run: python3 .github/timing/report.py duplicates
+
+      - name: Build everything
+        run: |
+          # shellcheck disable=SC2086 # BINS holds several arguments
+          cargo build --release --locked --target "$TARGET" $BINS
+
+      # The wrapper changes the fingerprint of our crates only, so cargo builds
+      # those again and keeps the dependencies.
+      - name: Build our crates with the profiler
+        env:
+          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/.github/timing/rustc-profile
+          PROFILE_DIR: ${{ github.workspace }}/profile
+        run: |
+          start=$SECONDS
+          # shellcheck disable=SC2086 # BINS holds several arguments
+          cargo build -j 1 --release --locked --timings --target "$TARGET" $BINS
+          python3 .github/timing/report.py build serial "$((SECONDS - start))"
+          cp target/cargo-timings/cargo-timing.html profile/serial.html
+
+      - name: Report profile
+        run: python3 .github/timing/report.py profile profile
+
+      - name: Upload profile
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: profile
+          path: profile
+          retention-days: 14

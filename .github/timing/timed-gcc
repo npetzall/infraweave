@@ -1,0 +1,19 @@
+#!/bin/sh
+# Stands in for the linker of a native musl build. Logs each link as:
+# <start> <end> <size in bytes> <output file>
+# The name must end in -gcc: rustc picks the argument style from it.
+dir=$(dirname "$0")
+out=unknown
+previous=
+for arg in "$@"; do
+    [ "$previous" = "-o" ] && out=$arg
+    previous=$arg
+done
+[ -f "$dir/use-lld" ] && set -- -fuse-ld=lld "$@"
+start=$(date +%s.%N)
+cc "$@"
+rc=$?
+end=$(date +%s.%N)
+size=$(wc -c < "$out" 2>/dev/null || echo 0)
+echo "$start $end $((size)) $(basename "$out")" >> "$dir/link.log"
+exit $rc

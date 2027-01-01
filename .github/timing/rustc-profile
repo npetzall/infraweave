@@ -1,0 +1,42 @@
+#!/bin/bash
+# RUSTC_WORKSPACE_WRAPPER: cargo calls it as `rustc-profile <rustc> <args>`, for
+# our own crates only. Writes to $PROFILE_DIR/<crate>-<type>/:
+#   passes.jsonl       how long each rustc pass took
+#   *.mono_items.json  how much code each generic function was instantiated into
+# The -Z flags need RUSTC_BOOTSTRAP on a stable rustc. Only for measuring.
+set -uo pipefail
+
+rustc=$1
+shift
+
+name=
+type=
+previous=
+for arg in "$@"; do
+    case "$previous" in
+        --crate-name) name=$arg ;;
+        --crate-type) type=$arg ;;
+    esac
+    previous=$arg
+done
+
+# cargo also calls it to ask for the version and the target's configuration.
+if [[ -z "$type" || "$name" == "___" || "$name" == build_script_* ]]; then
+    exec "$rustc" "$@"
+fi
+
+# A crate's library and binary can have the same name, so keep them apart.
+out="$PROFILE_DIR/$name-$type"
+mkdir -p "$out"
+
+# Passes the rest of stderr on at once: cargo starts dependent crates from it.
+# A high descriptor, since cargo's jobserver may use the low ones.
+{
+    RUSTC_BOOTSTRAP=1 "$rustc" "$@" \
+        -Ztime-passes -Ztime-passes-format=json \
+        "-Zdump-mono-stats=$out" -Zdump-mono-stats-format=json \
+        2>&1 >&200 |
+        awk -v passes="$out/passes.jsonl" '
+            sub(/^time: /, "") { print > passes; next }
+            { print; fflush() }' >&2
+} 200>&1
