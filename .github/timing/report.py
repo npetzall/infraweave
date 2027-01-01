@@ -169,7 +169,8 @@ def report_profile(directory):
         link = passes["link_crate"] or passes["link"]
         code = 0
         for file in glob.glob(f"{path}*.mono_items.json"):
-            for item in json.load(open(file)):
+            # rustc leaves the file empty for a crate that generates no code.
+            for item in json.loads(open(file).read() or "[]"):
                 code += item["total_estimate"]
                 # The first path segment: the crate that the function is from.
                 if found := re.search(r"[A-Za-z_]\w*(?=::)", item["name"]):
