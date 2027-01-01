@@ -1,7 +1,8 @@
 #!/bin/sh
 # Stands in for the linker of a native musl build. Logs each link as:
 # <start> <end> <size in bytes> <output file>
-# The name must end in -gcc: rustc picks the argument style from it.
+# The name must end in -gcc or -clang: rustc picks the argument style from it.
+# Called as timed-clang (a symlink to this file) it links with clang, else with cc.
 dir=$(dirname "$0")
 out=unknown
 previous=
@@ -10,8 +11,12 @@ for arg in "$@"; do
     previous=$arg
 done
 [ -f "$dir/use-lld" ] && set -- -fuse-ld=lld "$@"
+case "$0" in
+*-clang) linker=clang ;;
+*) linker=cc ;;
+esac
 start=$(date +%s.%N)
-cc "$@"
+"$linker" "$@"
 rc=$?
 end=$(date +%s.%N)
 size=$(wc -c < "$out" 2>/dev/null || echo 0)

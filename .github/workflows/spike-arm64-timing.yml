@@ -1,6 +1,7 @@
-# SPIKE, not for merging. How much faster do the binaries build when our own
-# crates are optimised for size? Nothing is cached between runs.
-# Earlier runs compared cross with native arm64 (53138725538, 53148356169).
+# SPIKE, not for merging. Does linking with clang and lld work for native musl
+# builds, and is it faster than cc with lld? Nothing is cached between runs.
+# Earlier runs compared cross with native arm64 (53138725538, 53148356169) and
+# optimising our crates for size (53164699185).
 name: Spike arm64 timing
 
 on:
@@ -35,6 +36,8 @@ jobs:
           - { name: arm64-native-lld-size, runner: ubuntu-24.04-arm, tool: cargo, target: aarch64-unknown-linux-musl, size: true }
           - { name: amd64-cross, runner: ubuntu-latest, tool: cross, target: x86_64-unknown-linux-musl, size: false }
           - { name: amd64-cross-size, runner: ubuntu-latest, tool: cross, target: x86_64-unknown-linux-musl, size: true }
+          - { name: arm64-clang-lld, runner: ubuntu-24.04-arm, tool: cargo, target: aarch64-unknown-linux-musl, size: false, clang: true }
+          - { name: amd64-clang-lld, runner: ubuntu-latest, tool: cargo, target: x86_64-unknown-linux-musl, size: false, clang: true }
     env:
       VARIANT: ${{ matrix.variant.name }}
       REPEAT: ${{ matrix.repeat }}
@@ -62,15 +65,24 @@ jobs:
         run: cargo install cross --git https://github.com/cross-rs/cross --rev 49cd054de9b832dfc11a4895c72b0aef533b5c6a
 
       # On arm64 the cc crate looks for aarch64-linux-musl-gcc, which musl-tools
-      # does not ship. The linker wrapper calls cc, as rustc would.
+      # does not ship. The linker wrapper calls cc, as rustc would, or clang.
       - name: Install musl-tools
         if: matrix.variant.tool == 'cargo'
+        env:
+          CLANG: ${{ matrix.variant.clang }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools lld
-          echo "CC_aarch64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=$GITHUB_WORKSPACE/.github/timing/timed-gcc" >> "$GITHUB_ENV"
-          touch .github/timing/use-lld
+          sudo apt-get install -y --no-install-recommends musl-tools clang lld
+          clang --version; ld.lld --version
+          target=${TARGET//-/_}
+          echo "CC_$target=musl-gcc" >> "$GITHUB_ENV"
+          if [ "$CLANG" = true ]; then
+            echo "CARGO_TARGET_${target^^}_LINKER=$GITHUB_WORKSPACE/.github/timing/timed-clang" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_${target^^}_RUSTFLAGS=-Clink-arg=-fuse-ld=lld -Ctarget-feature=+crt-static" >> "$GITHUB_ENV"
+          else
+            echo "CARGO_TARGET_${target^^}_LINKER=$GITHUB_WORKSPACE/.github/timing/timed-gcc" >> "$GITHUB_ENV"
+            touch .github/timing/use-lld
+          fi
 
       # The change to test, as it would be in Cargo.toml. Dependencies stay at 3.
       - name: Optimise our crates for size
