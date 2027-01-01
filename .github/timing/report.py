@@ -3,6 +3,7 @@
   report.py build <cold|warm> <seconds>   cargo's timing report and the link log
   report.py profile <dir>                 what rustc-profile wrote
   report.py duplicates                    crates that are built in several versions
+  report.py sizes                         size of each binary
 
 Prints notices, which can be read through the public API (job logs and artifacts
 need a sign-in), and the same JSON to the job summary.
@@ -217,6 +218,12 @@ def report_duplicates():
     })
 
 
+def report_sizes():
+    names = re.findall(r"--bin (\S+)", os.environ["BINS"])
+    sizes = {n: os.path.getsize(f'target/{os.environ["TARGET"]}/release/{n}') / 1e6 for n in names}
+    emit("binary sizes", {"total_mb": round(sum(sizes.values()), 1), **{n: round(v, 1) for n, v in sizes.items()}})
+
+
 match sys.argv[1:]:
     case ["build", phase, seconds]:
         report_build(phase, int(seconds))
@@ -224,5 +231,7 @@ match sys.argv[1:]:
         report_profile(directory)
     case ["duplicates"]:
         report_duplicates()
+    case ["sizes"]:
+        report_sizes()
     case _:
         sys.exit(__doc__)
