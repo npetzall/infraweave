@@ -3,7 +3,8 @@
 # settings, so that a local build is the same as the one in CI.
 #   image -> cold build (saves the cache) -> warm builds (use the cache)
 # Earlier runs: cross or native arm64 (53138725538, 53148356169), our crates
-# optimised for size (53164699185), clang or cc with lld (53201484428).
+# optimised for size (53164699185), clang or cc with lld (53201484428), the build
+# image on Ubuntu 24.04 (53226140821).
 name: Spike arm64 timing
 
 on:
@@ -38,7 +39,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - { arch: arm64, runner: ubuntu-24.04-arm }
+          - { arch: arm64, runner: ubuntu-26.04-arm }
           - { arch: amd64, runner: ubuntu-latest }
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
@@ -73,9 +74,11 @@ jobs:
             echo "$REF exists"
             exit 0
           fi
-          docker build -t "$REF" --build-arg RUST_VERSION="$RUST_VERSION" \
-            --label "org.opencontainers.image.source=$SOURCE" .github/build-image
-          docker push "$REF"
+          # zstd is smaller than the default gzip, and faster to unpack.
+          docker buildx build --build-arg RUST_VERSION="$RUST_VERSION" \
+            --label "org.opencontainers.image.source=$SOURCE" \
+            --output "type=image,name=$REF,push=true,oci-mediatypes=true,compression=zstd,force-compression=true" \
+            .github/build-image
 
   image:
     name: image (multi-arch)
@@ -128,7 +131,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: arm64, runner: ubuntu-24.04-arm }
+          - { arch: arm64, runner: ubuntu-26.04-arm }
           - { arch: amd64, runner: ubuntu-latest }
     steps:
       - &checkout
@@ -137,6 +140,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - &python
+        name: Install python for the report
+        run: apt-get update && apt-get install -y --no-install-recommends python3
       - name: Build
         uses: ./.github/actions/spike-build
         with: { kind: image, phase: cold, repeat: 1 }
@@ -144,7 +150,7 @@ jobs:
   image-warm:
     name: warm image (${{ matrix.arch }}, ${{ matrix.repeat }})
     needs: [image, image-cold]
-    runs-on: &runner ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    runs-on: &runner ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 60
     permissions: *read
     container: *container
@@ -155,6 +161,7 @@ jobs:
         repeat: [1, 2, 3]
     steps:
       - *checkout
+      - *python
       - name: Build
         uses: ./.github/actions/spike-build
         with: { kind: image, phase: warm, repeat: "${{ matrix.repeat }}" }

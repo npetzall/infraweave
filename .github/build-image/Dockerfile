@@ -5,14 +5,14 @@
 #   docker run --rm -v "$PWD:/work" -v infraweave-target:/work/target \
 #     -v infraweave-registry:/usr/local/cargo/registry infraweave-build \
 #     cargo build --release --locked --target aarch64-unknown-linux-musl --bin cli
-FROM docker.io/library/ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+FROM docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
-# perl and make build the vendored OpenSSL, zstd is for the GitHub cache, and
-# python3 only for the report of the timing spike.
+# Only C is compiled, so no build-essential: it adds a C++ compiler. perl and make
+# build the vendored OpenSSL, git and zstd are for the checkout and cache actions.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential ca-certificates curl git lld musl-tools perl python3 zstd \
-    && rm -rf /var/lib/apt/lists/*
+        ca-certificates curl gcc git libc6-dev make musl-tools perl zstd \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/log/* /usr/share/doc/* /usr/share/man/*
 
 ARG RUST_VERSION
 ARG RUSTUP_VERSION=1.29.4
@@ -22,6 +22,8 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     RUSTUP_TOOLCHAIN=${RUST_VERSION}
+# A layer of its own: a new Rust version then leaves the packages layer as it is.
+# lld comes with Rust. Ubuntu's would add another copy of LLVM.
 RUN set -eu; \
     case "$(uname -m)" in \
         aarch64) sha=62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125 ;; \
@@ -35,7 +37,10 @@ RUN set -eu; \
     chmod +x /tmp/rustup-init; \
     /tmp/rustup-init -y --no-modify-path --profile minimal \
         --default-toolchain "$RUST_VERSION" --target "$(uname -m)-unknown-linux-musl"; \
-    rm /tmp/rustup-init
+    sysroot=$(rustc --print sysroot); \
+    ln -s "$sysroot/lib/rustlib/$(uname -m)-unknown-linux-gnu/bin/gcc-ld/ld.lld" /usr/local/bin/ld.lld; \
+    ld.lld --version; \
+    rm -rf /tmp/rustup-init "$sysroot/share/doc" "$sysroot/share/man"
 
 # The cc crate looks for <arch>-linux-musl-gcc, which musl-tools does not ship
 # for arm64. Only the variables of the target being built have an effect.
