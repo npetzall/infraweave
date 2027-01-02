@@ -104,7 +104,9 @@ jobs:
           [[ $digest == sha256:* ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           for arch in amd64 arm64; do
-            size=$(docker buildx imagetools inspect --raw "$REF-$arch" | jq '[.layers[].size] | add / 1e6 | floor')
+            image=$(docker buildx imagetools inspect --raw "$REF" \
+              | jq -r --arg arch "$arch" '.manifests[] | select(.platform.architecture == $arch) | .digest')
+            size=$(docker buildx imagetools inspect --raw "$IMAGE@$image" | jq '[.layers[].size] | add / 1e6 | floor')
             echo "::notice title=image size::$arch: $size MB compressed"
           done
 
