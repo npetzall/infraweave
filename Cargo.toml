@@ -109,3 +109,68 @@ split-debuginfo = "packed"
 [profile.ci-tests.package."*"]
 debug = false
 opt-level = 1
+
+# Our own crates are optimised for size: about half the build time. Listed by name,
+# because "*" would also optimise proc macros and build scripts.
+[profile.release.package.cli]
+opt-level = "s"
+
+[profile.release.package.crd_templator]
+opt-level = "s"
+
+[profile.release.package.env_aws_direct]
+opt-level = "s"
+
+[profile.release.package.env_azure]
+opt-level = "s"
+
+[profile.release.package.env_azure_direct]
+opt-level = "s"
+
+[profile.release.package.env_common]
+opt-level = "s"
+
+[profile.release.package.env_defs]
+opt-level = "s"
+
+[profile.release.package.env_utils]
+opt-level = "s"
+
+[profile.release.package.gitops]
+opt-level = "s"
+
+[profile.release.package.graph]
+opt-level = "s"
+
+[profile.release.package.http_client]
+opt-level = "s"
+
+[profile.release.package.infraweave-chat]
+opt-level = "s"
+
+[profile.release.package.infraweave-mcp]
+opt-level = "s"
+
+[profile.release.package.infraweave-tools]
+opt-level = "s"
+
+[profile.release.package.infraweave_py]
+opt-level = "s"
+
+[profile.release.package.integration-tests]
+opt-level = "s"
+
+[profile.release.package.internal-api]
+opt-level = "s"
+
+[profile.release.package.internal-api-local]
+opt-level = "s"
+
+[profile.release.package.operator]
+opt-level = "s"
+
+[profile.release.package.reconciler]
+opt-level = "s"
+
+[profile.release.package.terraform_runner]
+opt-level = "s"

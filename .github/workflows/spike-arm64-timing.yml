@@ -1,7 +1,9 @@
-# SPIKE, not for merging. Does linking with clang and lld work for native musl
-# builds, and is it faster than cc with lld? Nothing is cached between runs.
-# Earlier runs compared cross with native arm64 (53138725538, 53148356169) and
-# optimising our crates for size (53164699185).
+# SPIKE, not for merging. Is a build in our own build image as fast as one on the
+# bare runner? The image holds the packages, the Rust version and the linker
+# settings, so that a local build is the same as the one in CI.
+#   image -> cold build (saves the cache) -> warm builds (use the cache)
+# Earlier runs: cross or native arm64 (53138725538, 53148356169), our crates
+# optimised for size (53164699185), clang or cc with lld (53201484428).
 name: Spike arm64 timing
 
 on:
@@ -14,146 +16,207 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
   K8S_OPENAPI_ENABLED_VERSION: v1.33
+  IMAGE: ghcr.io/${{ github.repository }}/build-spike
   BINS: >-
     --bin cli --bin gitops --bin internal-api-aws-unified --bin internal-api-local
     --bin infraweave-chat --bin operator --bin reconciler --bin terraform_runner
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  time:
-    name: ${{ matrix.variant.name }} (${{ matrix.repeat }})
-    runs-on: ${{ matrix.variant.runner }}
-    timeout-minutes: 60
+  # The tag is a hash of what goes into the image, so that an unchanged image is
+  # not built again.
+  image-arch:
+    name: image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     permissions:
       contents: read
+      packages: write
     strategy:
-      fail-fast: false
       matrix:
-        repeat: [1, 2, 3]
-        variant:
-          # arm64 as we want to build it, and amd64 as CI does today. cross links
-          # in its container, so there are no link times for it.
-          - { name: arm64-native-lld, runner: ubuntu-24.04-arm, tool: cargo, target: aarch64-unknown-linux-musl, size: false }
-          - { name: arm64-native-lld-size, runner: ubuntu-24.04-arm, tool: cargo, target: aarch64-unknown-linux-musl, size: true }
-          - { name: amd64-cross, runner: ubuntu-latest, tool: cross, target: x86_64-unknown-linux-musl, size: false }
-          - { name: amd64-cross-size, runner: ubuntu-latest, tool: cross, target: x86_64-unknown-linux-musl, size: true }
-          - { name: arm64-clang-lld, runner: ubuntu-24.04-arm, tool: cargo, target: aarch64-unknown-linux-musl, size: false, clang: true }
-          - { name: amd64-clang-lld, runner: ubuntu-latest, tool: cargo, target: x86_64-unknown-linux-musl, size: false, clang: true }
-    env:
-      VARIANT: ${{ matrix.variant.name }}
-      REPEAT: ${{ matrix.repeat }}
-      TOOL: ${{ matrix.variant.tool }}
-      TARGET: ${{ matrix.variant.target }}
+        include:
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+          - { arch: amd64, runner: ubuntu-latest }
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain (from rust-toolchain.toml)
+      - name: Log into GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Calculate the tag
+        id: tag
+        run: |
+          rust=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          hash=$({ echo "$rust"; cat .github/build-image/Dockerfile; } | sha256sum | cut -c1-16)
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "tag=$hash" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push, unless it exists
+        env:
+          RUST_VERSION: ${{ steps.tag.outputs.rust }}
+          REF: ${{ env.IMAGE }}:${{ steps.tag.outputs.tag }}-${{ matrix.arch }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          if docker buildx imagetools inspect "$REF" > /dev/null 2>&1; then
+            echo "$REF exists"
+            exit 0
+          fi
+          docker build -t "$REF" --build-arg RUST_VERSION="$RUST_VERSION" \
+            --label "org.opencontainers.image.source=$SOURCE" .github/build-image
+          docker push "$REF"
+
+  image:
+    name: image (multi-arch)
+    needs: image-arch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
+    steps:
+      - name: Log into GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Combine the two images
+        id: merge
+        env:
+          REF: ${{ env.IMAGE }}:${{ needs.image-arch.outputs.tag }}
+        run: |
+          docker buildx imagetools create -t "$REF" "$REF-amd64" "$REF-arm64"
+          digest=$(docker buildx imagetools inspect "$REF" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ $digest == sha256:* ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          for arch in amd64 arm64; do
+            size=$(docker buildx imagetools inspect --raw "$REF-$arch" | jq '[.layers[].size] | add / 1e6 | floor')
+            echo "::notice title=image size::$arch: $size MB compressed"
+          done
+
+  # The image is named by its digest: a tag could be moved between the jobs.
+  image-cold:
+    name: cold image (${{ matrix.arch }})
+    needs: image
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions: &read
+      contents: read
+      packages: read
+    container: &container
+      image: ghcr.io/${{ github.repository }}/build-spike@${{ needs.image.outputs.digest }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    strategy: &cold
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+          - { arch: amd64, runner: ubuntu-latest }
+    steps:
+      - &checkout
+        name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        uses: ./.github/actions/spike-build
+        with: { kind: image, phase: cold, repeat: 1 }
+
+  image-warm:
+    name: warm image (${{ matrix.arch }}, ${{ matrix.repeat }})
+    needs: [image, image-cold]
+    runs-on: &runner ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    permissions: *read
+    container: *container
+    strategy: &warm
+      fail-fast: false
+      matrix:
+        arch: [arm64, amd64]
+        repeat: [1, 2, 3]
+    steps:
+      - *checkout
+      - name: Build
+        uses: ./.github/actions/spike-build
+        with: { kind: image, phase: warm, repeat: "${{ matrix.repeat }}" }
+
+  # The same builds without the image: what the image has to keep up with.
+  host-cold:
+    name: cold host (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions: &contents
+      contents: read
+    strategy: *cold
+    steps:
+      - *checkout
+      - &rust
+        name: Install Rust toolchain (from rust-toolchain.toml)
         uses: ./.github/actions/setup-rust
         with:
-          targets: ${{ env.TARGET }}
-
-      - name: Describe the runner
-        run: |
-          model=$(lscpu | sed -nE 's/^Model name: *//p' | head -1)
-          echo "CPU=$model" >> "$GITHUB_ENV"
-          echo "$model, $(nproc) cpus"; free -g; cc --version; ld --version
-
-      - name: Install cross
-        if: matrix.variant.tool == 'cross'
-        run: cargo install cross --git https://github.com/cross-rs/cross --rev 49cd054de9b832dfc11a4895c72b0aef533b5c6a
-
-      # On arm64 the cc crate looks for aarch64-linux-musl-gcc, which musl-tools
-      # does not ship. The linker wrapper calls cc, as rustc would, or clang.
-      - name: Install musl-tools
-        if: matrix.variant.tool == 'cargo'
-        env:
-          CLANG: ${{ matrix.variant.clang }}
+          targets: ${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}-unknown-linux-musl
+      - &musl
+        name: Install musl-tools and lld
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools clang lld
-          clang --version; ld.lld --version
-          target=${TARGET//-/_}
+          sudo apt-get install -y --no-install-recommends musl-tools lld
+          target=$(uname -m)_unknown_linux_musl
           echo "CC_$target=musl-gcc" >> "$GITHUB_ENV"
-          if [ "$CLANG" = true ]; then
-            echo "CARGO_TARGET_${target^^}_LINKER=$GITHUB_WORKSPACE/.github/timing/timed-clang" >> "$GITHUB_ENV"
-            echo "CARGO_TARGET_${target^^}_RUSTFLAGS=-Clink-arg=-fuse-ld=lld -Ctarget-feature=+crt-static" >> "$GITHUB_ENV"
-          else
-            echo "CARGO_TARGET_${target^^}_LINKER=$GITHUB_WORKSPACE/.github/timing/timed-gcc" >> "$GITHUB_ENV"
-            touch .github/timing/use-lld
-          fi
+          echo "CARGO_TARGET_${target^^}_RUSTFLAGS=-Clink-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+      - name: Build
+        uses: ./.github/actions/spike-build
+        with: { kind: host, phase: cold, repeat: 1 }
 
-      # The change to test, as it would be in Cargo.toml. Dependencies stay at 3.
-      - name: Optimise our crates for size
-        if: matrix.variant.size
+  host-warm:
+    name: warm host (${{ matrix.arch }}, ${{ matrix.repeat }})
+    needs: host-cold
+    runs-on: *runner
+    timeout-minutes: 60
+    permissions: *contents
+    strategy: *warm
+    steps:
+      - *checkout
+      - *rust
+      - *musl
+      - name: Build
+        uses: ./.github/actions/spike-build
+        with: { kind: host, phase: warm, repeat: "${{ matrix.repeat }}" }
+
+  # The repository's cache space is limited, and the oldest caches go first.
+  clean-up:
+    name: delete the caches
+    needs: [image-warm, host-warm]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - name: Delete the caches of this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          cat >> Cargo.toml <<'TOML'
-
-          [profile.release]
-          opt-level = "s"
-
-          [profile.release.package."*"]
-          opt-level = 3
-          TOML
-
-      # A throwaway crate: pulls the cross image, so that no download is timed.
-      - name: Warm up
-        run: |
-          cargo fetch --locked --target "$TARGET"
-          mkdir -p "$RUNNER_TEMP/probe/src"
-          cd "$RUNNER_TEMP/probe"
-          printf '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n' > Cargo.toml
-          echo 'fn main() {}' > src/main.rs
-          "$TOOL" build --release --target "$TARGET"
-          rm -f "$GITHUB_WORKSPACE/.github/timing/link.log"
-
-      - name: Cold build
-        run: |
-          start=$SECONDS
-          # shellcheck disable=SC2086 # BINS holds several arguments
-          "$TOOL" build --release --locked --timings --target "$TARGET" $BINS
-          echo "SECONDS_TAKEN=$((SECONDS - start))" >> "$GITHUB_ENV"
-
-      - name: Report cold build
-        run: |
-          python3 .github/timing/report.py build cold "$SECONDS_TAKEN"
-          cp target/cargo-timings/cargo-timing.html cold.html
-
-      # What a run with a warm cache does: rust-cache keeps the dependencies and
-      # drops the workspace crates.
-      - name: Warm build
-        run: |
-          git ls-files -z '*.rs' | xargs -0 touch
-          start=$SECONDS
-          # shellcheck disable=SC2086 # BINS holds several arguments
-          "$TOOL" build --release --locked --timings --target "$TARGET" $BINS
-          echo "SECONDS_TAKEN=$((SECONDS - start))" >> "$GITHUB_ENV"
-
-      - name: Report warm build
-        run: |
-          python3 .github/timing/report.py build warm "$SECONDS_TAKEN"
-          cp target/cargo-timings/cargo-timing.html warm.html
-
-      # The images copy these into distroless and Alpine, so they must not need a
-      # dynamic loader.
-      - name: Check that the binaries are static and start
-        run: |
-          for bin in ${BINS//--bin/}; do
-            headers=$(readelf --program-headers --wide "target/$TARGET/release/$bin")
-            if grep -q INTERP <<< "$headers"; then
-              echo "::error::$bin is dynamically linked"
-              exit 1
-            fi
-          done
-          "target/$TARGET/release/cli" --version
-          python3 .github/timing/report.py sizes
-
-      - name: Upload timing reports
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: timing-${{ matrix.variant.name }}-${{ matrix.repeat }}
-          path: |
-            cold.html
-            warm.html
-          retention-days: 14
+          gh cache list --limit 100 --json id,key,sizeInBytes \
+            --jq ".[] | select(.key | test(\"spike-(image|host)-$GITHUB_RUN_ID\")) | [.id, .key, .sizeInBytes] | @tsv" > caches
+          while IFS=$'\t' read -r id key size; do
+            echo "::notice title=cache size::$key: $((size / 1000000)) MB"
+            gh cache delete "$id"
+          done < caches

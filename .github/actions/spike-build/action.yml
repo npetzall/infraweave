@@ -1,0 +1,76 @@
+name: Spike build
+description: >-
+  Build all Linux binaries with a cold or a warm cache, and report the times.
+  The same steps run in the build image and directly on the runner.
+inputs:
+  kind:
+    description: image or host. Only names the variant and its cache.
+    required: true
+  phase:
+    description: cold saves the cache, warm must find it.
+    required: true
+  repeat:
+    description: Number of this run of the variant.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Describe the runner
+      shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        REPEAT: ${{ inputs.repeat }}
+      run: |
+        {
+          echo "CPU=$(lscpu | sed -nE 's/^Model name: *//p' | head -1)"
+          echo "VARIANT=$(uname -m)-$KIND"
+          echo "REPEAT=$REPEAT"
+          echo "TARGET=$(uname -m)-unknown-linux-musl"
+        } >> "$GITHUB_ENV"
+        rustc -vV; cc --version; ld.lld --version
+
+    # The run id keeps the cold build cold, and the warm one off older caches.
+    - name: Cache Rust dependencies
+      id: cache
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: spike-${{ inputs.kind }}-${{ github.run_id }}
+        save-if: ${{ inputs.phase == 'cold' }}
+        cache-bin: false
+
+    - name: Check that the cache is there
+      if: ${{ inputs.phase == 'warm' && steps.cache.outputs.cache-hit != 'true' }}
+      shell: bash
+      run: |
+        echo "::error::the cold build's cache was not found"
+        exit 1
+
+    - name: Build
+      shell: bash
+      run: |
+        start=$SECONDS
+        # shellcheck disable=SC2086 # BINS holds several arguments
+        cargo build --release --locked --timings --target "$TARGET" $BINS
+        echo "SECONDS_TAKEN=$((SECONDS - start))" >> "$GITHUB_ENV"
+
+    - name: Report
+      shell: bash
+      env:
+        PHASE: ${{ inputs.phase }}
+      run: |
+        python3 .github/timing/report.py build "$PHASE" "$SECONDS_TAKEN"
+        python3 .github/timing/report.py sizes
+
+    # The images copy these into distroless and Alpine, so they must not need a
+    # dynamic loader.
+    - name: Check that the binaries are static and start
+      shell: bash
+      run: |
+        for bin in ${BINS//--bin/}; do
+          headers=$(readelf --program-headers --wide "target/$TARGET/release/$bin")
+          if grep -q INTERP <<< "$headers"; then
+            echo "::error::$bin is dynamically linked"
+            exit 1
+          fi
+        done
+        "target/$TARGET/release/cli" --version
